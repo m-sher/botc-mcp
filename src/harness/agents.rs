@@ -109,7 +109,7 @@ impl Default for HarnessConfig {
             // (mirrors grok's available_models staying empty here).
             claude_bin: PathBuf::from("claude"),
             claude_models: Vec::new(),
-            claude_model: "claude-opus-4-8".into(),
+            claude_model: "claude-opus-5".into(),
             agent_mcp_bin: PathBuf::from("botc-agent-mcp"),
             work_root: PathBuf::from("/tmp/botc-harness"),
             socket_path: PathBuf::from("/tmp/botc-harness/engine.sock"),
@@ -185,8 +185,10 @@ pub fn find_claude() -> PathBuf {
 /// never the `opus`/`sonnet` alias. The first entry is the default.
 pub fn load_claude_models() -> Vec<String> {
     [
+        "claude-opus-5",
         "claude-opus-4-8",
         "claude-sonnet-5",
+        "claude-fable-5",
         "claude-haiku-4-5-20251001",
     ]
     .iter()
@@ -1757,11 +1759,10 @@ pub fn claude_context_from_result(v: &Value, model: &str) -> Option<ContextWindo
     if tokens_used == 0 && window_tokens == 0 {
         return None;
     }
-    let usage_pct = if window_tokens > 0 {
-        (tokens_used.saturating_mul(100) / window_tokens) as u32
-    } else {
-        0
-    };
+    let usage_pct = tokens_used
+        .saturating_mul(100)
+        .checked_div(window_tokens)
+        .unwrap_or(0) as u32;
     Some(ContextWindow {
         tokens_used,
         window_tokens,
