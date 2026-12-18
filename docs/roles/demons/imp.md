@@ -27,17 +27,17 @@
 
 ### Starpass (self-kill)
 
-1. You choose yourself at night → you die.
-2. Storyteller chooses a **living Minion** → becomes the Imp.
+1. You choose yourself at night. If the kill succeeds, you die.
+2. A living Scarlet Woman with an active ability must become the Imp if at least five players were alive before the death. Otherwise, the Storyteller chooses a **living Minion** to become the Imp. If none remain, good wins.
 3. New Imp is told they are now the Imp.
 4. New Imp does **not** kill again that same night.
-5. Game continues.
+5. Check the win conditions.
 
 ### If you die
 
 | Situation | Result |
 | --- | --- |
-| You die and Scarlet Woman is ineligible or absent | Good wins |
-| You die with 5+ living and Scarlet Woman in play | Scarlet Woman becomes Imp |
-| You starpass | A Minion becomes Imp |
-| You die leaving exactly two alive at the same moment | Good wins |
+| You die outside starpass and Scarlet Woman is ineligible or absent | Good wins |
+| You die with 5+ living (including you) and Scarlet Woman's ability is active | Scarlet Woman becomes Imp |
+| You starpass successfully | A living Minion becomes Imp, prioritizing eligible Scarlet Woman |
+| You die without succession, leaving exactly two alive at the same moment | Good wins |

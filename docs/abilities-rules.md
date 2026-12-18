@@ -33,7 +33,7 @@ Persistent effects from a dead or ability-less source end
 | Wording | Who decides |
 | --- | --- |
 | Player **chooses** | That player |
-| No chooser named | Storyteller (e.g. which Minion gets starpass, Mayor bounce target) |
+| No chooser named | Storyteller (e.g. which Minion gets starpass when Scarlet Woman's ability does not require succession, Mayor bounce target) |
 
 ## Illegal choices
 

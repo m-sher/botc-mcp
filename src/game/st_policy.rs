@@ -40,7 +40,7 @@ pub enum PendingHostDecision {
     /// Imp self-targeted with living minions; host chooses which becomes the Imp.
     /// Imp is still alive in the grimoire until the host resolves this decision.
     StarpassPick {
-        /// Living minion seats at the moment of starpass (Imp still alive).
+        /// Eligible living minion seats (only Scarlet Woman if her ability requires succession).
         minions: Vec<SeatId>,
         /// Imp seat that will die when starpass completes.
         dead_imp: SeatId,

@@ -20,8 +20,8 @@ If good and evil would both win at the same moment (e.g. Demon dies leaving two 
 | --- | --- |
 | **Saint** | If the Saint is **executed**, good loses (evil wins). Night death of the Saint does **not** auto-lose. |
 | **Mayor** | If only **three** living players remain and **no execution** occurs that day, the Mayor’s team wins. Storyteller may also redirect a night death off the Mayor onto another player. |
-| **Scarlet Woman** | If the Demon dies while **5+** players are alive, Scarlet Woman becomes the Imp — game continues. If **4 or fewer** alive when the Demon dies, good wins. |
-| **Imp starpass** | If the Imp kills **themself** at night, a living Minion becomes the Imp — game continues. |
+| **Scarlet Woman** | If the Demon dies while **5+** players are alive (including the Demon) and Scarlet Woman's ability is active, she becomes the Imp, including on starpass. |
+| **Imp starpass** | If the Imp kills **themself** at night, an eligible Scarlet Woman must become the Imp. Otherwise, the Storyteller selects a living Minion. With no living Minions, good wins. |
 
 ## What does not end the game
 
@@ -32,7 +32,8 @@ If good and evil would both win at the same moment (e.g. Demon dies leaving two 
 ## Checklist after each death
 
 1. Did the Demon die?
-   - Scarlet Woman in play and 5+ living → convert SW to Imp; continue.
+   - Living Scarlet Woman with an active ability and 5+ living before death → convert SW to Imp.
+   - Successful Imp self-kill with another living Minion → convert the selected Minion to Imp.
    - Else → **good wins**.
 2. Exactly two living players and a living Demon? → **evil wins**.
 3. Saint executed? → **evil wins**.

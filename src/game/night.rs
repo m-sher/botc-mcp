@@ -74,7 +74,7 @@ pub fn build_first_night_queue(game: &Game) -> Vec<NightStep> {
 ///
 /// Ravenkeeper wakes are **not** pre-queued here: they are inserted after the demon kill
 /// via `die_from_demon` when a player-facing Ravenkeeper dies. Undertaker is included when
-/// the seat is alive **and** there was an execution today (`executed_today`).
+/// the seat is alive **and** a player died by execution today (`executed_today`).
 pub fn build_other_night_queue(game: &Game) -> Vec<NightStep> {
     let mut q = Vec::new();
 
@@ -252,6 +252,9 @@ impl Game {
 
         self.pending_night = None;
         if needs_host {
+            if self.st_choice_mode == StChoiceMode::Random {
+                return self.apply_default_host_decision();
+            }
             // Cursor stays on DemonKill until host_decide / skip resolves pending_host.
             return Ok(());
         }
@@ -261,6 +264,31 @@ impl Game {
     }
 
     fn begin_step(&mut self, step: NightStep) -> StepOutcome {
+        // A player may die after their wake was queued. Only Ravenkeeper acts on death.
+        let living_actor = match step {
+            NightStep::Poisoner { seat }
+            | NightStep::Spy { seat }
+            | NightStep::Washerwoman { seat }
+            | NightStep::Librarian { seat }
+            | NightStep::Investigator { seat }
+            | NightStep::Chef { seat }
+            | NightStep::Empath { seat }
+            | NightStep::FortuneTeller { seat }
+            | NightStep::Butler { seat }
+            | NightStep::Monk { seat }
+            | NightStep::DemonKill { seat }
+            | NightStep::Undertaker { seat } => Some(seat),
+            NightStep::Ravenkeeper { .. }
+            | NightStep::SetupMarkers
+            | NightStep::MinionBriefing
+            | NightStep::DemonBriefing
+            | NightStep::Dawn => None,
+        };
+        if living_actor.is_some_and(|seat| !self.seats.iter().any(|s| s.id == seat && s.alive)) {
+            self.advance_cursor();
+            return StepOutcome::Advanced;
+        }
+
         match step {
             NightStep::SetupMarkers => {
                 self.advance_cursor();

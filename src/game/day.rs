@@ -590,22 +590,19 @@ fn mayor_three_no_exec_wins(game: &Game) -> bool {
 /// Mark seat dead via execution; Saint → Evil; Imp → SW / demon death; then [`win_check`].
 pub fn resolve_execution(game: &mut Game, seat: SeatId) {
     let alive_before = living_count(game);
-    let (true_char, disabled) = game
-        .seats
-        .iter()
-        .find(|s| s.id == seat)
-        .map(|s| (s.true_character, s.ability_disabled()))
-        .unwrap_or((None, true));
-
-    if let Some(s) = game.seats.iter_mut().find(|s| s.id == seat) {
-        if s.alive {
-            s.alive = false;
-            // Dead seats keep / gain one ghost vote for the rest of the game.
-            s.ghost_vote_available = true;
-        }
-    }
-    game.executed_today = Some(seat);
+    let Some(s) = game.seats.iter_mut().find(|s| s.id == seat) else {
+        return;
+    };
     game.public_log.push(PublicEvent::Executed { seat });
+    // Executing a player who already died neither kills them nor triggers death abilities.
+    if !s.alive {
+        return;
+    }
+    let (true_char, disabled) = (s.true_character, s.ability_disabled());
+    s.alive = false;
+    // Dead seats keep / gain one ghost vote for the rest of the game.
+    s.ghost_vote_available = true;
+    game.executed_today = Some(seat);
     // Also surface as immediate day death for consumers that listen for PlayerDied.
     game.public_log.push(PublicEvent::PlayerDied { seat });
 

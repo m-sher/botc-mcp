@@ -76,7 +76,7 @@ pub struct Game {
     pub host_lie_queue: VecDeque<String>,
     /// Seats that died during the current night (demon kill, etc.).
     pub deaths_tonight: Vec<SeatId>,
-    /// Seat executed during the current day, if any (Undertaker eligibility).
+    /// Seat that died by execution today, if any (Undertaker eligibility).
     pub executed_today: Option<SeatId>,
     /// Living seats that have already nominated today.
     pub day_nominators: Vec<SeatId>,
@@ -524,6 +524,14 @@ impl Game {
         Ok(())
     }
 
+    // A Mayor redirect can prevent death only by hitting a dead player,
+    // an active Soldier, or someone protected by the Monk.
+    fn mayor_can_prevent_death(&self, mayor: SeatId) -> bool {
+        self.seats
+            .iter()
+            .any(|s| s.id != mayor && !crate::game::ability::protect::is_demon_killable(self, s.id))
+    }
+
     pub(crate) fn apply_host_decision(&mut self, decision: HostDecision) -> Result<(), GameError> {
         let pending = self
             .pending_host
@@ -534,6 +542,11 @@ impl Game {
                 PendingHostDecision::MayorRedirect { mayor, .. },
                 HostDecision::MayorRedirect { choice },
             ) => {
+                if choice == MayorRedirectChoice::Nobody && !self.mayor_can_prevent_death(mayor) {
+                    return Err(GameError::IllegalAction(
+                        "no dead or protected Mayor redirect target",
+                    ));
+                }
                 self.pending_host = None;
                 crate::game::ability::evil::resolve_mayor_host_choice(self, mayor, choice);
                 self.advance_after_host_decision();
@@ -572,11 +585,13 @@ impl Game {
             .clone()
             .ok_or(GameError::IllegalAction("no pending host decision"))?;
         match pending {
-            PendingHostDecision::MayorRedirect { .. } => {
-                // Skip default: nobody dies. Host may still pick kill_mayor / kill_other.
-                self.apply_host_decision(HostDecision::MayorRedirect {
-                    choice: MayorRedirectChoice::Nobody,
-                })
+            PendingHostDecision::MayorRedirect { mayor, .. } => {
+                let choice = if self.mayor_can_prevent_death(mayor) {
+                    MayorRedirectChoice::Nobody
+                } else {
+                    MayorRedirectChoice::KillMayor
+                };
+                self.apply_host_decision(HostDecision::MayorRedirect { choice })
             }
             PendingHostDecision::StarpassPick { minions, dead_imp } => {
                 // Random among living minions.

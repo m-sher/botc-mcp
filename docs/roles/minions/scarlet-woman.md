@@ -9,7 +9,8 @@
 
 - You gain full Imp powers going forward.
 - The game does **not** end on that Demon death.
-- If the Demon dies with **4 or fewer** alive → good wins; you do not convert.
+- The count includes the dying Demon. If the ability is active and the Imp kills themself, you must receive the starpass.
+- With **4 or fewer** alive or while poisoned, this ability does not convert you. The Imp can still choose themself and the Storyteller can select you for the Imp's starpass.
 - Conversion is secret to the town; you are informed privately.
 
 On first night with 7+ players, you learn who the Demon is (and fellow Minions).

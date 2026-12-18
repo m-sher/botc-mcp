@@ -64,19 +64,7 @@ pub fn apply_demon_death(game: &mut Game, _dead_imp: SeatId, alive_before: u32) 
         return;
     }
 
-    if alive_before < 5 {
-        return;
-    }
-
-    let sw_id = game.seats.iter().find_map(|s| {
-        if s.alive && s.true_character == Some(Character::ScarletWoman) && !s.ability_disabled() {
-            Some(s.id)
-        } else {
-            None
-        }
-    });
-
-    let Some(sw_id) = sw_id else {
+    let Some(sw_id) = eligible_scarlet_woman(game, alive_before) else {
         return;
     };
 
@@ -94,6 +82,20 @@ pub fn apply_demon_death(game: &mut Game, _dead_imp: SeatId, alive_before: u32) 
             note: Some("You are now the Imp.".to_string()),
         },
     );
+}
+
+/// The Scarlet Woman's mandatory succession condition, including Imp starpass.
+pub(super) fn eligible_scarlet_woman(game: &Game, alive_before: u32) -> Option<SeatId> {
+    if alive_before < 5 {
+        return None;
+    }
+    game.seats.iter().find_map(|s| {
+        if s.alive && s.true_character == Some(Character::ScarletWoman) && !s.ability_disabled() {
+            Some(s.id)
+        } else {
+            None
+        }
+    })
 }
 
 /// Living-seat count (helper for callers computing `alive_before`).

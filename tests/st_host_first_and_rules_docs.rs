@@ -347,3 +347,41 @@ fn host_state_exposes_st_choice_mode() {
     );
     let _ = tokens;
 }
+
+#[test]
+fn mayor_default_needs_a_legal_redirect_for_a_no_death_night() {
+    use botc_mcp::game::NightActionPayload;
+    for mode in [StChoiceMode::Random, StChoiceMode::HostFirst] {
+        let (mut game, host, tokens) = start_scripted(
+            83,
+            vec![
+                RoleAssignment::normal(SeatId(0), Character::Mayor),
+                RoleAssignment::normal(SeatId(1), Character::Imp),
+                RoleAssignment::normal(SeatId(2), Character::Virgin),
+                RoleAssignment::normal(SeatId(3), Character::Baron),
+                RoleAssignment::normal(SeatId(4), Character::Slayer),
+            ],
+            |opts| opts.st_choice_mode = mode,
+        );
+        to_day1(&mut game, &host);
+        game.enter_night(2).unwrap();
+        game.night_action(
+            &tokens[1],
+            NightActionPayload::PickOne { target: SeatId(0) },
+        )
+        .unwrap();
+        if mode == StChoiceMode::HostFirst {
+            assert!(game
+                .host_decide(
+                    &host,
+                    HostDecision::MayorRedirect {
+                        choice: botc_mcp::game::MayorRedirectChoice::Nobody,
+                    }
+                )
+                .is_err());
+            skip_night_action(&mut game, &host).unwrap();
+        }
+        assert!(!game.seats[0].alive);
+        assert!(matches!(game.phase, Phase::Day { day: 2, .. }));
+    }
+}

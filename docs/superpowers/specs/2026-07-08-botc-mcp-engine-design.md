@@ -419,15 +419,15 @@ When `seat.ability_disabled()` (Drunk outsider OR poisoned):
 6. If target was Ravenkeeper and ability not disabled → wake Ravenkeeper for choose player → learn **true** character (with registration if Recluse/Spy).
 7. Win check after kill chain (usually not on N1).
 
-**Imp starpass:** if target == self:
+**Imp starpass:** if target == self and the kill succeeds:
 
 1. Imp dies.
-2. Host/engine picks living Minion via policy §11 (`starpass_target`).
+2. Host/engine picks eligible living Minion via policy §11 (`starpass_target`).
 3. That seat `true_character = Imp`; private `YouAre` Imp; clear old minion ability.
 4. No second kill tonight.
-5. Win check: Demon still exists → no good win.
+5. Win check after succession or, if no Minion remains, the Imp's death.
 
-**Scarlet Woman:** checked on Demon death from **execution or other non-starpass** causes (§10). Starpass is not “Demon dies for good win”; it’s conversion of role. If Imp dies by execution and SW eligible → SW becomes Imp.
+**Scarlet Woman:** checked on Demon death, including starpass (§10). If SW is eligible, she must become Imp. Otherwise, a successful starpass can still transfer the role to a living Minion.
 
 ### 9.6 Per-role night resolution (normative)
 
@@ -591,20 +591,17 @@ resolve_execution(seat):
 ### 10.4 Demon death helper
 
 ```text
-apply_demon_death(seat):
+apply_demon_death(seat, alive_before):
   // seat was Imp
-  living = count alive AFTER this death applied
-  if ScarletWoman in play and SW.alive and living >= 5 and SW not disabled:
+  if ScarletWoman in play and SW.alive and alive_before >= 5 and SW not disabled:
      convert SW to Imp; private YouAre; return
   else:
      Good wins
 ```
 
-Note: living count for SW is after Imp removed. Spec: “5 or more players alive when the Demon dies” — count living **excluding the just-dead Demon**, i.e. remaining living ≥ 5? Official: if 5+ alive when demon dies, SW transforms. Usually interpreted as alive count **including** demon before death ≥ 5, or remaining ≥ 4? Standard TB: SW works if **5+ players still alive** after? Wiki: “If there are 5 or more alive when the Demon dies”. Common reading: count alive **before** removing demon ≥ 5, or after?  
-**Decision used in community tools:** If alive players **≥ 5 before death**, SW converts (Demon is among the 5). Example: 5 alive including Imp → Imp executed → 4 left + SW becomes Imp.  
 **Normative:** Let `alive_before` include the dying Demon. SW converts if `alive_before >= 5` and SW alive and not disabled.
 
-Starpass: not a “good wins” demon death.
+Starpass: if SW is eligible, she must become the Imp. Otherwise, another living Minion can become Imp and prevent a Good win.
 
 ---
 
@@ -647,7 +644,7 @@ When Mayor would die at night and not disabled: redirect kill to uniform random 
 
 ### 11.4 Starpass target
 
-Uniform random living Minion; if none (shouldn’t happen), Imp dies and Good wins.
+If the Scarlet Woman is eligible under §10.4, she is the sole legal recipient. Otherwise, the host picks a living Minion (skip or random mode selects uniformly). If none remain, Imp dies and Good wins.
 
 ### 11.5 Washerwoman “correct” pick
 

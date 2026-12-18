@@ -19,7 +19,7 @@ The Storyteller is the moderator (in this project: the MCP / server). Not on a t
 | Red herring placement | Running without a Demon |
 | Spy / Recluse registration per detection | Revealing secrets outside abilities |
 | Mayor night-death bounce target | Ignoring thresholds or night order |
-| Which Minion receives Imp starpass | |
+| Which living Minion receives Imp starpass when Scarlet Woman's ability does not require succession | |
 
 Prefer false info that creates a coherent, playable bluff environment without
 hard-coding a winner.
@@ -47,8 +47,8 @@ are rejected. Only `host_decide` / `skip_night_action` may proceed. Night info p
 | False info (drunk/poisoned) | host pending | `host_decide` `night_info` **or** `host_queue_lie`; skip → seeded lie |
 | Spy/Recluse registration (incl. Virgin / Slayer day) | immediate policy | `start_game.registration_mode`: `random` / `always_true` / `always_misreg` |
 | Drunk face, red herring, demon bluffs | seeded-random | `start_game.drunk_faces`, `red_herring`, `demon_bluffs` |
-| Mayor night bounce | host pending | `host_decide` type `mayor_redirect`; skip → **nobody dies** |
-| Imp starpass minion | host pending | `host_decide` type `starpass_pick`; skip → random living minion |
+| Mayor night bounce | host pending | `host_decide` type `mayor_redirect`; skip redirects to a dead or protected player if possible, otherwise the Mayor dies |
+| Imp starpass minion | host pending | `host_decide` type `starpass_pick`; skip → random eligible living minion (only Scarlet Woman when her ability requires succession) |
 | Disabled-role free-text queue | optional | `host_queue_lie` FIFO; **cleared at dawn** |
 
 ## Private channels

@@ -416,7 +416,7 @@ fn describe_pending_host(ph: &PendingHostDecision) -> String {
             living_others,
         } => format!(
             "The Imp attacked the Mayor (P{}). With `host_decide` choose one: bounce the kill onto \
-             another living player ({}), let nobody die, or let the Mayor die. Or `skip_night_action` \
+             another living player ({}), choose nobody if a dead or protected target exists, or let the Mayor die. Or `skip_night_action` \
              for the engine default.",
             mayor.0,
             seats(living_others)

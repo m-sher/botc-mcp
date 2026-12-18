@@ -55,13 +55,16 @@ pub fn try_demon_kill(game: &mut Game, demon_seat: SeatId, target: SeatId) -> Ki
         .seats
         .iter()
         .find(|s| s.id == demon_seat)
-        .map(|s| s.ability_disabled())
+        .map(|s| !s.alive || s.ability_disabled())
         .unwrap_or(true);
     if imp_disabled {
         return KillResult::Survived;
     }
 
     if target == demon_seat {
+        if is_monk_protected(game, target) {
+            return KillResult::Survived;
+        }
         return resolve_starpass(game, demon_seat);
     }
 
@@ -90,6 +93,10 @@ fn resolve_starpass(game: &mut Game, imp_seat: SeatId) -> KillResult {
         return KillResult::Died(imp_seat);
     }
 
+    // The Scarlet Woman's ability takes priority over ST discretion, including on starpass.
+    if let Some(scarlet_woman) = win::eligible_scarlet_woman(game, win::living_count(game)) {
+        living_minions.retain(|id| *id == scarlet_woman);
+    }
     living_minions.sort_by_key(|id| id.0);
     game.pending_host = Some(PendingHostDecision::StarpassPick {
         minions: living_minions,
