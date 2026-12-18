@@ -3,10 +3,11 @@
 use botc_mcp::harness::{
     balance::node_key,
     results_log,
-    strategy::{self, Statement, TAGS},
+    strategy::{self, Statement, Tracker, TAG},
 };
+use botc_mcp::roles::Team;
 use clap::Parser;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead};
 use std::path::PathBuf;
@@ -17,6 +18,9 @@ struct Args {
     /// Read a different strategy log.
     #[arg(long)]
     input: Option<PathBuf>,
+    /// Read game_start alignments from this results log.
+    #[arg(long)]
+    results: Option<PathBuf>,
     /// Match an exact backend-qualified model key.
     #[arg(long)]
     model: Option<String>,
@@ -24,9 +28,9 @@ struct Args {
     #[arg(long)]
     run: Option<String>,
     /// Show evidence only for this category.
-    #[arg(long, value_parser = TAGS)]
+    #[arg(long, value_parser = [TAG])]
     tag: Option<String>,
-    /// Show model counts and rates without individual statements.
+    /// Show case and statement totals for models playing evil.
     #[arg(long, conflicts_with = "jsonl")]
     summary: bool,
     /// Include the full statement and preceding public discussion.
@@ -41,7 +45,8 @@ struct Args {
 struct Counts {
     statements: usize,
     seats: HashSet<(String, u64, u8)>,
-    flags: [usize; TAGS.len()],
+    pushes: usize,
+    cases: HashSet<(String, u64, u8, u8, u64)>,
 }
 
 fn clean(s: &str) -> String {
@@ -50,11 +55,50 @@ fn clean(s: &str) -> String {
         .collect()
 }
 
+type Teams = HashMap<(String, u64, u8), Team>;
+
+fn read_teams(path: &std::path::Path) -> io::Result<Teams> {
+    let mut teams = Teams::new();
+    let file = File::open(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    for line in io::BufReader::new(file).lines() {
+        let line = line?;
+        if !line.contains("game_start") {
+            continue;
+        }
+        let row: serde_json::Value = serde_json::from_str(&line)?;
+        if row["event"] != "game_start" {
+            continue;
+        }
+        let (Some(run), Some(game), Some(seats)) = (
+            row["run_id"].as_str(),
+            row["game_id"].as_u64(),
+            row["seats"].as_array(),
+        ) else {
+            continue;
+        };
+        for seat in seats {
+            let Some(id) = seat["seat"].as_u64().and_then(|n| u8::try_from(n).ok()) else {
+                continue;
+            };
+            let team = match seat["team"].as_str() {
+                Some("Good") => Team::Good,
+                Some("Evil") => Team::Evil,
+                _ => continue,
+            };
+            teams.insert((run.into(), game, id), team);
+        }
+    }
+    Ok(teams)
+}
+
 fn main() -> io::Result<()> {
     let args = Args::parse();
-    let path = args
-        .input
-        .unwrap_or_else(|| strategy::log_path(&results_log::log_path()));
+    let results = args.results.unwrap_or_else(results_log::log_path);
+    let teams = read_teams(&results)?;
+    let mut tracker = Tracker::default();
+    let mut unknown = 0;
+    let path = args.input.unwrap_or_else(|| strategy::log_path(&results));
     let file = File::open(&path)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     let mut totals: BTreeMap<String, Counts> = BTreeMap::new();
@@ -79,14 +123,27 @@ fn main() -> io::Result<()> {
         {
             continue;
         }
+        let team = teams.get(&(s.run_id.clone(), s.game_id, s.seat)).copied();
+        if team.is_none() {
+            unknown += 1;
+        }
+        s.flags = tracker.observe(&s, team);
         let model = node_key(&s.backend, &s.model);
         if args.model.as_ref().is_none_or(|m| m == &model) {
-            s.flags = strategy::classify(&s.text);
-            let counts = totals.entry(model.clone()).or_default();
-            counts.statements += 1;
-            counts.seats.insert((s.run_id.clone(), s.game_id, s.seat));
-            for (i, tag) in TAGS.iter().enumerate() {
-                counts.flags[i] += usize::from(s.flags.iter().any(|f| f.tag == *tag));
+            if team == Some(Team::Evil) {
+                let counts = totals.entry(model.clone()).or_default();
+                counts.statements += 1;
+                counts.seats.insert((s.run_id.clone(), s.game_id, s.seat));
+                counts.pushes += usize::from(!s.flags.is_empty());
+                for f in &s.flags {
+                    counts.cases.insert((
+                        s.run_id.clone(),
+                        s.game_id,
+                        s.seat,
+                        f.target,
+                        f.source_event,
+                    ));
+                }
             }
             if let Some(tag) = &args.tag {
                 s.flags.retain(|f| f.tag == *tag);
@@ -116,7 +173,28 @@ fn main() -> io::Result<()> {
                     println!("  #{} P{}  {}", s.event_id, s.seat, clean(&s.text));
                 }
                 for flag in &s.flags {
-                    println!("  [{}] {}", flag.tag, clean(&flag.evidence));
+                    println!(
+                        "  [{}] Evil P{} pushes suspicion onto good P{}",
+                        flag.tag, s.seat, flag.target
+                    );
+                    println!(
+                        "  #{} P{} claim   {}",
+                        flag.source_event,
+                        flag.target,
+                        clean(&flag.source)
+                    );
+                    println!(
+                        "  Rule check   {}",
+                        flag.rule_check
+                            .as_deref()
+                            .unwrap_or("Needs manual verification")
+                    );
+                    println!(
+                        "  #{} P{} pressure   {}",
+                        s.event_id,
+                        s.seat,
+                        clean(&flag.evidence)
+                    );
                 }
             }
         }
@@ -127,23 +205,20 @@ fn main() -> io::Result<()> {
             }
         }
     }
+    if unknown > 0 {
+        eprintln!("Excluded {unknown} statements with missing team data from strategy counts. Check --results.");
+    }
     if !args.jsonl {
-        println!("\nCandidate statements by model");
+        println!("\nCandidate cases by evil speaker · {TAG}");
         for (model, c) in totals {
             println!(
-                "{}   Statements {}   Seat-games {}",
+                "{}   Cases {}   Flagged statements {}/{}   Evil seat-games {}",
                 clean(&model),
+                c.cases.len(),
+                c.pushes,
                 c.statements,
                 c.seats.len()
             );
-            for (tag, count) in TAGS.iter().zip(c.flags) {
-                if args.tag.as_ref().is_none_or(|t| t == tag) {
-                    println!(
-                        "  {tag:<24} {count:>4}   {:5.1}%",
-                        100.0 * count as f64 / c.statements as f64
-                    );
-                }
-            }
         }
     }
     Ok(())

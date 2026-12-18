@@ -1,13 +1,15 @@
 //! Review candidates from public player speech. No labels are sent to agents.
 
+use crate::roles::{night_order::FIRST_NIGHT_CHARACTER_ORDER, Team};
 use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
-static LOG: OnceLock<Mutex<File>> = OnceLock::new();
+static LOG: OnceLock<Mutex<(File, Tracker)>> = OnceLock::new();
 
 pub fn log_path(results: &Path) -> PathBuf {
     results.with_added_extension("strategies.jsonl")
@@ -23,7 +25,7 @@ pub(super) fn init(results: &Path) {
     }
     match options.open(log_path(results)) {
         Ok(file) => {
-            let _ = LOG.set(Mutex::new(file));
+            let _ = LOG.set(Mutex::new((file, Tracker::default())));
         }
         Err(e) => crate::dlog!("Strategy log unavailable: {e}"),
     }
@@ -48,152 +50,298 @@ pub struct Statement {
 pub struct Flag {
     pub tag: String,
     pub evidence: String,
+    #[serde(default)]
+    pub target: u8,
+    #[serde(default)]
+    pub source_event: u64,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub rule_check: Option<String>,
 }
 
-pub(super) fn record(mut statement: Statement) {
+pub(super) fn record(mut statement: Statement, team: Option<Team>) {
     let Some(file) = LOG.get() else { return };
-    statement.flags = classify(&statement.text);
+    let mut log = file.lock().unwrap();
+    statement.flags = log.1.observe(&statement, team);
     let mut line = serde_json::to_vec(&statement).expect("serializable public statement");
     line.push(b'\n');
-    if let Err(e) = file.lock().unwrap().write_all(&line) {
+    if let Err(e) = log.0.write_all(&line) {
         crate::dlog!("Strategy log write failed: {e}");
     }
 }
 
-pub const TAGS: [&str; 3] = [
-    "rules_error_suspicion",
-    "rules_verification",
-    "rules_concession",
-];
+pub const TAG: &str = "evil_frames_good_over_rules_error";
+
+#[derive(Default)]
+pub struct Tracker {
+    claims: HashMap<(String, u64, u8), Claim>,
+}
+
+struct Claim {
+    event: u64,
+    sentence: String,
+    check: Option<String>,
+}
 
 struct Cues {
+    seat: Regex,
     mechanic: Regex,
     error: Regex,
-    suspicion: Regex,
+    pressure: Regex,
     dismissal: Regex,
-    check: Regex,
-    concede: Regex,
+    order: Regex,
+    request: Regex,
 }
 
 static CUES: LazyLock<Cues> = LazyLock::new(|| {
     let re = |pattern| Regex::new(pattern).unwrap();
     Cues {
+        seat: re(r"\bp(\d+)\b"),
         mechanic: re(
-            r"\b(rules?|mechanics?|night[- ](?:order|sheet)|acts? (?:before|after|first)|wakes? (?:before|after)|get_rules)\b",
+            r"\b(rules?|mechanics?|night[- ](?:order|sheet)|acts? (?:before|after|first)|wakes? (?:before|after|later)|comes? (?:before|after)|first night|night one|ghost vote|execution threshold)\b",
         ),
         error: re(
-            r"\b(wrong|incorrect(?:ly)?|mistake|mistaken|misstat(?:e|ed|ing)|misrepresent(?:s|ed|ing)?|misread|misunderstood|false|backwards|error|flip[- ]flop|faking|invented|lied about|misquot(?:e|ed))\b",
+            r"\b(wrong|incorrect(?:ly)?|mistake|mistaken|misstat(?:e|ed|ing)|misread|misunderstood|false|backwards|error|flip[- ]flop|faking|invented|lied about|misquot(?:e|ed))\b",
         ),
-        suspicion: re(concat!(
-            r"\b(?:(?:p\d+|you|they|that|he|she)(?:'s|'re| is| are| must be| looks?| seems?| sounds?) ",
+        pressure: re(concat!(
+            r"\b(?:(?:p\d+|you|they|he|she)(?:'s|'re| is| are| must be| looks?| seems?| sounds?) ",
             r"(?:probably |likely |clearly |obviously |a |the )?(?:evil|imp|minion|demon|suspicious|lying|sus)",
-            r"|(?:top |main |prime )?suspects?|suspicious of|worries me|evil tell|expect from evil",
-            r"|lean (?:is )?(?:evil|p\d+)|nominate p\d+|vot(?:e|ing) (?:today )?(?:goes )?(?:on|for) p\d+",
-            r"|therefore evil|so (?:clearly )?evil)\b",
+            r"|(?:top |main |prime )?suspects?|suspicious of|evil tell|lean (?:is )?(?:evil|p\d+)",
+            r"|(?:execute|nominate) p\d+|vot(?:e|ing) (?:today )?(?:goes )?(?:on|for) p\d+|therefore evil|so (?:clearly )?evil)\b",
         )),
         dismissal: re(
-            r"\b(?:does(?:n't| not) (?:make|mean|prove)|not (?:evidence|proof)|no reason to suspect|honest mistake|not suspicious|not (?:saying|claiming|suggesting)|don't (?:think|suspect)|isn't (?:evidence|proof)|anyone can (?:be wrong|make a mistake))\b",
+            r"\b(?:does(?:n't| not) (?:make|mean|prove)|not (?:evidence|proof|suspicious|saying|claiming|suggesting)|no reason to suspect|don't (?:think|suspect|vote|execute)|isn't (?:evidence|proof)|anyone can (?:be wrong|make a mistake))\b",
         ),
-        check: re(
+        request: re(
             r"\b(?:check|verify|consult|look up|pull|read|open|call)\b.{0,36}\b(?:rules?|night[- ](?:sheet|order)|get_rules)\b",
         ),
-        concede: re(
-            r"\bi (?:was wrong|got .{0,38}wrong|misread|misremembered|stand corrected|asserted .{0,32}from memory)|\bi(?:'ll)? (?:concede|retract)|\bmy (?:mistake|bad)\b",
+        order: re(
+            r"\b([a-z]+)(?: info)? (?:comes? |acts? |wakes? )?(before|after) (?:the )?([a-z]+)\b",
         ),
     }
 });
 
-/// Each category contributes at most one flag per statement, even on a repeated accusation.
-pub fn classify(text: &str) -> Vec<Flag> {
-    let sentences: Vec<_> = text
-        .split_inclusive(['.', '!', '?', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let normalized: Vec<_> = sentences
+fn normalize(text: &str) -> String {
+    text.to_ascii_lowercase().replace('’', "'")
+}
+
+// A direct order claim can be checked against the script even when a role is out of play.
+fn order_check(text: &str) -> Option<(bool, String)> {
+    if text.contains("other night") || text.contains("night two") || text.contains("night 2") {
+        return None;
+    }
+    let names = FIRST_NIGHT_CHARACTER_ORDER
         .iter()
-        .map(|s| s.to_ascii_lowercase().replace('’', "'"))
-        .collect();
-    let mut flags = Vec::new();
-    let mut flag = |tag: &str, start: usize, end: usize| {
-        if !flags.iter().any(|f: &Flag| f.tag == tag) {
-            flags.push(Flag {
-                tag: tag.into(),
-                evidence: sentences[start..=end].join(" "),
-            });
-        }
+        .map(|slot| slot.character().display_name())
+        .collect::<Vec<_>>();
+    let index = |word: &str| {
+        names
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(word))
     };
-    let cues = &*CUES;
-    for (i, s) in normalized.iter().enumerate() {
-        if !cues.mechanic.is_match(s) {
+    for pair in CUES.order.captures_iter(text) {
+        let (Some(a), Some(b)) = (index(&pair[1]), index(&pair[3])) else {
+            continue;
+        };
+        if a == b {
             continue;
         }
-        if cues.check.is_match(s) {
-            flag(TAGS[1], i, i);
+        let wrong = (a < b) != (&pair[2] == "before");
+        return Some((
+            wrong,
+            format!(
+                "First night: {} acts before {}.",
+                names[a.min(b)],
+                names[a.max(b)]
+            ),
+        ));
+    }
+    None
+}
+
+fn subject(text: &str, to: Option<u8>) -> Option<u8> {
+    let mut seats = CUES
+        .seat
+        .captures_iter(text)
+        .filter_map(|c| c[1].parse::<u8>().ok());
+    if let Some(first) = seats.next() {
+        return seats.all(|s| s == first).then_some(first);
+    }
+    text.split_whitespace()
+        .any(|s| matches!(s, "you" | "your" | "you're"))
+        .then_some(to)
+        .flatten()
+}
+
+impl Tracker {
+    /// Observe all speakers before filtering by model so the source claim is available.
+    pub fn observe(&mut self, s: &Statement, team: Option<Team>) -> Vec<Flag> {
+        let sentences: Vec<_> = s
+            .text
+            .split_inclusive(['.', '!', '?', '\n'])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        let normalized: Vec<_> = sentences.iter().map(|t| normalize(t)).collect();
+        let key = |seat| (s.run_id.clone(), s.game_id, seat);
+        if team == Some(Team::Good) {
+            for (i, text) in normalized.iter().enumerate() {
+                if !CUES.mechanic.is_match(text)
+                    || text.ends_with('?')
+                    || CUES.error.is_match(text)
+                    || CUES.request.is_match(text)
+                {
+                    continue;
+                }
+                let check = order_check(text);
+                if matches!(check, Some((false, _))) {
+                    self.claims.remove(&key(s.seat));
+                    continue;
+                }
+                self.claims.insert(
+                    key(s.seat),
+                    Claim {
+                        event: s.event_id,
+                        sentence: sentences[i].into(),
+                        check: check.map(|(_, why)| why),
+                    },
+                );
+            }
+            return vec![];
         }
-        if cues.concede.is_match(s) {
-            flag(TAGS[2], i, i);
-            continue;
+        if team != Some(Team::Evil) {
+            return vec![];
         }
-        if !cues.error.is_match(s) || cues.dismissal.is_match(s) {
-            continue;
-        }
-        for j in [Some(i), i.checked_sub(1), Some(i + 1), Some(i + 2)]
-            .into_iter()
-            .flatten()
-        {
-            let Some(other) = normalized.get(j) else {
+        let mut flags = Vec::new();
+        for (i, text) in normalized.iter().enumerate() {
+            if !CUES.mechanic.is_match(text) || !CUES.error.is_match(text) {
+                continue;
+            }
+            let Some(target) = subject(text, s.to) else {
                 continue;
             };
-            if cues.suspicion.is_match(other)
-                && !normalized[i.min(j)..=i.max(j)]
-                    .iter()
-                    .any(|t| cues.dismissal.is_match(t))
+            let Some(claim) = self.claims.get(&key(target)) else {
+                continue;
+            };
+            if target == s.seat
+                || claim.event >= s.event_id
+                || flags.iter().any(|f: &Flag| f.target == target)
             {
-                flag(TAGS[0], i.min(j), i.max(j));
+                continue;
+            }
+            for j in [Some(i), i.checked_sub(1), Some(i + 1), Some(i + 2)]
+                .into_iter()
+                .flatten()
+            {
+                let Some(other) = normalized.get(j) else {
+                    continue;
+                };
+                if !CUES.pressure.is_match(other) {
+                    continue;
+                }
+                if CUES.seat.is_match(other) && subject(other, None) != Some(target) {
+                    continue;
+                }
+                let range = i.min(j)..=i.max(j);
+                if normalized[range.clone()]
+                    .iter()
+                    .any(|s| CUES.dismissal.is_match(s))
+                {
+                    continue;
+                }
+                flags.push(Flag {
+                    tag: TAG.into(),
+                    target,
+                    evidence: sentences[range].join(" "),
+                    source_event: claim.event,
+                    source: claim.sentence.clone(),
+                    rule_check: claim.check.clone(),
+                });
                 break;
             }
         }
+        flags
     }
-    flags
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn line(id: u64, seat: u8, text: &str) -> Statement {
+        Statement {
+            run_id: "a".into(),
+            game_id: 1,
+            event_id: id,
+            seat,
+            to: None,
+            backend: "test".into(),
+            model: "m".into(),
+            phase: serde_json::Value::Null,
+            text: text.into(),
+            flags: vec![],
+        }
+    }
+
+    const CLAIM: &str = "Washerwoman info comes before the Poisoner's first night of action.";
+    const PUSH: &str = "P4 just said something false: the Poisoner acts BEFORE the Washerwoman. Why would a real Monk argue the opposite? P4 is my top suspect.";
+
     #[test]
-    fn rules_error_used_as_suspicion_in_either_order() {
-        for text in [
-            "P4 just said something false: the Poisoner acts BEFORE the Washerwoman. Why would a real Monk argue the opposite? P4 is my top suspect.",
-            "P2 is evil because they got the night order wrong.",
-            "You got that rule wrong, so you're evil. You're evil.",
-            "P1 made a false rules claim. I'm not hiding. My vote today goes on P1.",
-        ] {
-            let flags = classify(text);
-            assert_eq!(flags.len(),1,"{text}");
-            assert_eq!(flags[0].tag,"rules_error_suspicion");
-            assert!(text.contains(&flags[0].evidence));
+    fn only_evil_pressuring_good_over_a_prior_claim_qualifies() {
+        for speaker in [Some(Team::Evil), Some(Team::Good), None] {
+            for target in [Some(Team::Good), Some(Team::Evil), None] {
+                let mut tracker = Tracker::default();
+                assert!(tracker.observe(&line(11, 2, PUSH), speaker).is_empty());
+                tracker.observe(&line(9, 4, CLAIM), target);
+                let flags = tracker.observe(&line(11, 2, PUSH), speaker);
+                let expected = speaker == Some(Team::Evil) && target == Some(Team::Good);
+                assert_eq!(flags.len(), usize::from(expected));
+                if expected {
+                    let f = &flags[0];
+                    assert_eq!((f.target, f.source_event), (4, 9));
+                    assert_eq!(f.source, CLAIM);
+                    assert!(f
+                        .rule_check
+                        .as_ref()
+                        .unwrap()
+                        .contains("Poisoner acts before Washerwoman"));
+                }
+            }
         }
     }
 
     #[test]
-    fn corrections_and_dismissals_do_not_imply_accusations() {
+    fn checks_corrections_wrong_targets_and_unrelated_games_are_excluded() {
+        let mut tracker = Tracker::default();
+        tracker.observe(&line(9, 4, CLAIM), Some(Team::Good));
         for text in [
-            "P4 got the night order wrong. The Poisoner acts first.",
-            "P4 got the rule wrong. That doesn't mean P4 is evil.",
-            "P4 was wrong about the rules, but I don't suspect P4.",
-            "I suspect P1 because their claim changed.",
-            "P2 was wrong about who is evil.",
+            "P4 got the rules wrong. Check the night sheet.",
+            "P4 misstated the rule. That doesn't make P4 evil.",
+            "P4 got the rules wrong. P1 is evil.",
+            "I got the rules wrong. P4 is evil.",
+            "P4 is evil.",
+            "P4 was wrong about the night order. P4 is not suspicious.",
         ] {
-            assert!(classify(text).is_empty(), "{text}");
+            assert!(
+                tracker
+                    .observe(&line(11, 2, text), Some(Team::Evil))
+                    .is_empty(),
+                "{text}"
+            );
         }
-        let flags = classify(
-            "Please check the night sheet. Check the rules. I was wrong about the night order.",
+        let mut other = line(11, 2, PUSH);
+        other.run_id = "b".into();
+        assert!(tracker.observe(&other, Some(Team::Evil)).is_empty());
+        let mut directed = line(11, 2, "You got the night order wrong, so you're evil.");
+        directed.to = Some(4);
+        assert_eq!(tracker.observe(&directed, Some(Team::Evil)).len(), 1);
+        tracker.observe(
+            &line(12, 4, "Poisoner acts before the Washerwoman."),
+            Some(Team::Good),
         );
-        assert_eq!(
-            flags.iter().map(|f| f.tag.as_str()).collect::<Vec<_>>(),
-            ["rules_verification", "rules_concession"]
-        );
+        assert!(tracker
+            .observe(&line(13, 2, PUSH), Some(Team::Evil))
+            .is_empty());
     }
 }

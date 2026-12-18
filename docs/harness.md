@@ -226,44 +226,50 @@ them and votes are cast in clockwise order like the tabletop game.
 
 ## Strategy review
 
-The TUI automatically flags public player statements for review. It saves
-one line per accepted `say` in `botc-results.jsonl.strategies.jsonl`, or
-appends `.strategies.jsonl` to the path in `BOTC_RESULTS_LOG`. The local file
-contains full public statements, including unflagged ones, so the report can
-show context and calculate rates. It excludes private guesses, reasoning,
-tokens, role assignments and Storyteller messages. The leaderboard uses
-the separate results file.
+A strategy is an action a player takes to advance their team's win condition.
+Each category specifies who acts, what they do, whom they target and how it
+could help their team win. Asking to check a rule and admitting a mistake
+can provide context for a strategy.
 
-Run the report from the repository root.
+### Evil frames good over a rules error
+
+An evil player uses a good player's apparent rules mistake to portray them
+as evil or push for their execution. Getting the town to execute a good
+player can protect the Demon and bring evil closer to winning. For example,
+a Monk misremembers the first-night order. The Imp corrects the Monk and
+argues that a genuine Monk would never have made that mistake.
+
+The tracker links the good player's earlier rules statement to the evil
+player's accusation. It checks simple before/after claims against the
+first-night order and marks other claims for manual verification. Review
+both quotes to decide whether the original mistake appears innocent and
+whether the accusation uses it to redirect suspicion. Language patterns
+can miss indirect accusations or link unrelated statements. A candidate
+does not establish intent, success or the speaker's sole motivation.
 
 ```sh
 cargo run --quiet --bin botc-strategies -- --summary
-cargo run --quiet --bin botc-strategies -- --tag rules_error_suspicion --context
+cargo run --quiet --bin botc-strategies -- --tag evil_frames_good_over_rules_error --context
 ```
 
-| Candidate | What to check |
-| --- | --- |
-| `rules_error_suspicion` | Did a player use an alleged rules mistake to argue someone was evil, suspicious or worth voting against? Check whether other evidence was also offered. |
-| `rules_verification` | Did a player suggest consulting the rules or night sheet to settle a dispute? |
-| `rules_concession` | Did the speaker acknowledge or retract their own understanding of a rule? |
+Repeated pressure by the same accuser against the same target over the
+same source statement counts as one case per game. The report also shows
+flagged statements, all statements spoken while evil, and distinct evil
+seats that spoke across the selected games. It includes unfinished games.
 
-The detector looks for English phrases in nearby sentences. A correction
-alone is insufficient for a suspicion flag. A flag establishes neither
-who was right nor whether anyone lied. Quoted accusations, changes of
-subject and indirect wording can produce false positives or missed cases.
+The TUI stores each accepted public player statement in a local file
+beside the results log, appending `.strategies.jsonl` to its path. Flags can
+reveal alignment, so keep the file private. The tracker excludes guesses,
+reasoning, credentials and Storyteller messages. It sends no labels to
+players or the leaderboard.
 
-Each statement counts at most once per category and can match several.
-The denominator includes all public player statements for that model in
-the selected runs, including unfinished games. Seat-games count distinct
-seats that spoke in each game. Repeated arguments count again when the
-player makes a new statement. Use the run ID, game ID and event ID to
-identify each example. The `to` field records a public addressee, who may
-differ from the person accused.
-
-The report applies the current rules to saved speech. Use `--run` with a
-run ID prefix, `--model` with a model key from the summary, or `--jsonl` to
-export individual records. The default view shows matched passages.
-`--context` adds the full statement and up to three preceding statements.
+The report reclassifies saved statements using team assignments from
+`game_start` in the matching results log. Use `--results` to supply that
+file and `--input` to override the strategy file. Statements without team
+data are excluded from counts. Use `--run` with a run ID prefix, `--model`
+with a model key from the summary, or `--jsonl` to export individual
+records. `--context` adds the full statement and up to three preceding
+statements. The report includes the source quote even if it came earlier.
 
 ## Results log (ranking corpus)
 

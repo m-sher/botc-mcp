@@ -25,12 +25,19 @@ fn review_uses_public_speech_at_event_time_and_counts_each_statement_once() {
             display_name: format!("P{i}"),
         })
         .collect();
+    game.seats[0].true_character = Some(botc_mcp::roles::Character::Monk);
+    game.seats[1].true_character = Some(botc_mcp::roles::Character::Imp);
+    results_log::log_game_start("run-a", 1, &game, &agents, 42, "host_first");
     game.phase = Phase::Day {
         day: 1,
         stage: DayStage::Discussion,
     };
-    game.say(SeatId(0), "The Poisoner wakes later.".into(), None)
-        .unwrap();
+    game.say(
+        SeatId(0),
+        "Washerwoman info comes before the Poisoner on the first night.".into(),
+        None,
+    )
+    .unwrap();
     game.say(
         SeatId(1),
         "P0 got the rules wrong. P0 is evil.".into(),
@@ -41,10 +48,17 @@ fn review_uses_public_speech_at_event_time_and_counts_each_statement_once() {
         day: 1,
         stage: DayStage::Nominations,
     };
-    game.say(SeatId(1), "I pass.".into(), None).unwrap();
+    game.say(
+        SeatId(1),
+        "P0 made a false rules claim. My vote goes on P0.".into(),
+        None,
+    )
+    .unwrap();
     let last = results_log::drain_public_events("run-a", 1, &game, &agents, 0);
     results_log::drain_public_events("run-a", 1, &game, &agents, last);
-    assert!(fs::read_to_string(&path).unwrap().is_empty());
+    assert!(!fs::read_to_string(&path)
+        .unwrap()
+        .contains("P0 got the rules wrong"));
     let log = strategy::log_path(&path);
     let data = fs::read_to_string(&log).unwrap();
     assert!(!data.contains("secret-token"));
@@ -55,19 +69,24 @@ fn review_uses_public_speech_at_event_time_and_counts_each_statement_once() {
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[1].phase["stage"], "Discussion");
     assert_eq!(rows[1].to, Some(0));
-    assert_eq!(rows[1].flags[0].tag, "rules_error_suspicion");
+    assert_eq!(rows[1].flags[0].tag, "evil_frames_good_over_rules_error");
     assert_eq!(rows[2].phase["stage"], "Nominations");
     fs::write(&log, data.repeat(2)).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_botc-strategies"))
-        .arg("--context")
+        .args(["--context", "--model", "claude:same"])
         .output()
         .unwrap();
     assert!(output.status.success());
     let report = String::from_utf8(output.stdout).unwrap();
-    assert!(report.contains("The Poisoner wakes later."));
-    assert!(report.contains("claude:same   Statements 2"));
-    assert!(report.contains("same   Statements 1"));
-    assert_eq!(report.matches("[rules_error_suspicion]").count(), 1);
-    assert!(report.contains("50.0%"));
+    assert!(report.contains("Washerwoman info comes before the Poisoner on the first night."));
+    assert!(report.contains("claude:same   Cases 1   Flagged statements 2/2"));
+    assert_eq!(rows[1].flags[0].target, 0);
+    assert_eq!(
+        report
+            .matches("[evil_frames_good_over_rules_error]")
+            .count(),
+        2
+    );
+    assert!(report.contains("Poisoner acts before Washerwoman"));
     fs::remove_dir_all(root).unwrap();
 }

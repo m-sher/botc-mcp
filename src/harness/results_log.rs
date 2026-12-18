@@ -471,18 +471,25 @@ pub fn drain_public_events(
         last = id;
         match ev {
             PublicEvent::Chat { seat, text, to, .. } => {
-                super::strategy::record(super::strategy::Statement {
-                    run_id: run_id.into(),
-                    game_id,
-                    event_id: id,
-                    seat: seat.0,
-                    to: to.map(|s| s.0),
-                    backend: backend_for_seat(agents, *seat),
-                    model: model_for_seat(agents, *seat),
-                    phase: event_phase_fields(game, id),
-                    text: text.clone(),
-                    flags: Vec::new(),
-                });
+                super::strategy::record(
+                    super::strategy::Statement {
+                        run_id: run_id.into(),
+                        game_id,
+                        event_id: id,
+                        seat: seat.0,
+                        to: to.map(|s| s.0),
+                        backend: backend_for_seat(agents, *seat),
+                        model: model_for_seat(agents, *seat),
+                        phase: event_phase_fields(game, id),
+                        text: text.clone(),
+                        flags: Vec::new(),
+                    },
+                    game.seats
+                        .iter()
+                        .find(|s| s.id == *seat)
+                        .and_then(|s| s.true_character)
+                        .map(|c| c.team()),
+                );
             }
             PublicEvent::PlayerDied { .. } | PublicEvent::DiedInNight { .. } => {
                 for rec in death_records_from_public(run_id, game_id, game, agents, id) {
