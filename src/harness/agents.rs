@@ -888,7 +888,7 @@ impl AgentPool {
         report
     }
 
-    /// Restore the selected stopped agent's reconnect budget after an operator retry.
+    /// Reset a capped agent's reconnect budget before retrying the stopped session.
     pub fn reset_reconnect_cap(&mut self, index: usize) -> bool {
         let Some(agent) = self.agents.get_mut(index) else {
             return false;

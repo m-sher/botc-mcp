@@ -414,7 +414,7 @@ When `seat.ability_disabled()` (Drunk outsider OR poisoned):
 1. If target dead → no public death (sink); still “resolved”.
 2. If target monk_protected → no death.
 3. If target true Soldier and ability not disabled → no death.
-4. If target is Mayor and ability not disabled → **Mayor bounce policy** (§11): may redirect to another living non-unprotected seat; if bounce target also unkillable → nobody dies.
+4. If the Mayor would die with an active ability, apply the redirect policy in §11.3.
 5. Else mark target dead, add to `deaths_tonight`, shroud, ghost vote available.
 6. If target was Ravenkeeper and ability not disabled → wake Ravenkeeper for choose player → learn **true** character (with registration if Recluse/Spy).
 7. Win check after kill chain (usually not on N1).
@@ -640,7 +640,7 @@ Document registration draws in host debug log only.
 
 ### 11.3 Mayor bounce
 
-When Mayor would die at night and not disabled: redirect kill to uniform random other living seat that is not Soldier-protected/monk-protected; if none, nobody dies.
+The host chooses the outcome when the active Mayor would die at night. By default, nobody dies if a dead or protected alternative target exists. Otherwise the Mayor dies.
 
 ### 11.4 Starpass target
 
@@ -956,7 +956,7 @@ Not part of runtime behavior; order of build:
 | Chef adjacency | Full circle including dead seats |
 | Empath neighbors | Skip dead |
 | SW threshold | `alive_before >= 5` |
-| Mayor bounce | Random other living legal target |
+| Mayor bounce | Apply the redirect policy in §11.3 |
 | Drunk face pool | Uniform among 13 Townsfolk |
 | Ravenkeeper learns | True character name |
 | Spy grimoire if poisoned | Seeded fake snapshot |

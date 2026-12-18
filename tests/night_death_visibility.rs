@@ -159,8 +159,7 @@ fn public_alive_mask_distinguishes_night_vs_day_death() {
 
 #[test]
 fn game_ending_night_kill_does_not_hide_the_deciding_death() {
-    // Regression: a night kill ending the game skips dawn, so the terminal
-    // path must announce the deciding death and clear the pending marker.
+    // A terminal night kill must become public even when dawn is skipped.
     let lobby = Game::create(five_names(), 5).unwrap();
     let host = lobby.host_token.clone();
     let tokens = lobby.player_tokens.clone();

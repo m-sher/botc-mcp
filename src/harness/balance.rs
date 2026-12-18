@@ -121,13 +121,8 @@ pub fn node_key(backend: &str, model: &str) -> String {
     }
 }
 
-/// Read play [`History`] from a `botc-results.jsonl` file: the per-model record and the
-/// per-game team contrasts, from every `game_end` event (one per *completed* game).
-/// These are the same games the leaderboard rates — an aborted game (`game_abort`)
-/// produces no eval signal, so counting it would balance against games that never
-/// mattered. Legacy starts supply original roles only when paired with an end.
-/// A missing file or unreadable lines
-/// yield an empty history, and the caller falls back to a random assignment.
+/// Read per-model assignments and team contrasts for completed games.
+/// A missing or unreadable file yields empty history. Malformed lines are skipped.
 ///
 /// Each contest is the game's `z` vector: `model → (its Good seats / Good total) − (its
 /// Evil seats / Evil total)`, matching the rater's mean-team contrast. A game with an
@@ -187,8 +182,7 @@ pub fn read_history(path: &Path) -> History {
                     _ => {}
                 }
             }
-            // Older logs have a final snapshot only. Match the initial seat
-            // by id, even if the snapshots were written in different orders.
+            // Legacy end records can recover starting roles by seat ID from game_start.
             let assigned = start
                 .as_ref()
                 .and_then(|g| g.get("seats")?.as_array())

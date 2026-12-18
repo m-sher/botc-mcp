@@ -329,9 +329,8 @@ pub fn death_records_from_public(
         Some(PublicEvent::DiedInNight { seats }) => {
             seats.iter().map(|seat| enrich(*seat, "night")).collect()
         }
-        // Executed alone may represent executing an already-dead player.
-        // Only PlayerDied represents a new death. Look up the preceding event
-        // even if it was consumed by an earlier poll.
+        // An execution can target a dead seat. Count the day death on PlayerDied
+        // and recover its cause even when Executed fell in an earlier poll.
         Some(PublicEvent::PlayerDied { seat }) => {
             let cause = if matches!(game.public_log.event_at(id - 1),
                 Some(PublicEvent::Executed { seat: executed }) if executed == seat)

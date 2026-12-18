@@ -3,8 +3,8 @@
 //! Agents stay in one headless process and call [`WakeCoordinator::await_turn`]
 //! when idle. The coordinator plans from engine state ([`plan_ticks`]) and either
 //! returns a wake payload, a soft `idle` before the client tool timeout, or
-//! `game_over`. Wakes stay outstanding until a completing tool succeeds, so a
-//! client timeout mid-delivery cannot lose the turn (redelivered on re-await).
+//! `game_over`. A retry redelivers a wake while it remains current.
+//! Completion, offer expiry or a changed plan can retire it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
@@ -398,7 +398,7 @@ impl WakeCoordinator {
                             "status": "idle",
                             "next_since_seq": since,
                             "retry": true,
-                            "hint": "No wake yet (server poll budget). Call await_turn again immediately. If the tool times out instead, also re-call await_turn — wakes are durable.",
+                            "hint": "Call await_turn again after idle or a timeout. A current wake keeps its wake_id.",
                         });
                     }
                     let remaining = deadline.saturating_duration_since(now);
@@ -435,8 +435,7 @@ fn try_deliver(
     };
 
     // try_lock: never block on the store while holding the coordinator mutex.
-    // Completing tools hold the store then enter run_tool (coord) — if we
-    // waited here we'd deadlock with that order inverted.
+    // Tool dispatch acquires the store before the coordinator.
     let mut st = match store.try_lock() {
         Ok(s) => s,
         Err(std::sync::TryLockError::WouldBlock) => return Deliver::Idle,
@@ -984,7 +983,7 @@ mod tests {
             let actor = WakeActor::Player(SeatId(seat));
             let first = poll(&store, &coord, actor);
             assert_eq!(first["kind"], "vote");
-            // Old logic reset stall on cap, moving back to the first voter.
+            // Repeated delivery must preserve the current voter and elapsed stall.
             for _ in 0..(MAX_WAKE_REDELIVERIES * 2) {
                 assert_eq!(poll(&store, &coord, actor)["wake_id"], first["wake_id"]);
             }

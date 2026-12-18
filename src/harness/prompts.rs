@@ -46,8 +46,7 @@ Loop for the entire game:
    actions (`night_action` / `say` / `nominate` / `vote` / …), then call `await_turn` again.
 3. If `status` is **`idle`**: immediately call `await_turn` again (server poll budget ended;
    this is normal, not a failure).
-4. If `await_turn` **errors or times out**: call `await_turn` again. Wakes are durable — you
-   cannot miss a turn by timing out; the same `wake_id` may redeliver until you act.
+4. If `await_turn` **errors or times out**, call it again. A current wake keeps its `wake_id`.
 5. If `status` is **`game_over`**: stop.
 
 Never busy-poll with get_public_state instead of `await_turn`. Never invent other seats' private info.

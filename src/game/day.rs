@@ -602,7 +602,7 @@ pub fn resolve_execution(game: &mut Game, seat: SeatId) {
     }
     let (true_char, disabled) = (s.true_character, s.ability_disabled());
     s.alive = false;
-    // Dead seats keep / gain one ghost vote for the rest of the game.
+    // A newly dead player receives one ghost vote.
     s.ghost_vote_available = true;
     game.executed_today = Some(seat);
     // Also surface as immediate day death for consumers that listen for PlayerDied.

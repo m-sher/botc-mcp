@@ -545,8 +545,7 @@ impl Game {
         Ok(())
     }
 
-    // A Mayor redirect can prevent death only by hitting a dead player,
-    // an active Soldier, or someone protected by the Monk.
+    // The Nobody option requires a dead or protected alternative target.
     fn mayor_can_prevent_death(&self, mayor: SeatId) -> bool {
         self.seats
             .iter()
@@ -628,7 +627,7 @@ impl Game {
                 self.apply_host_decision(HostDecision::MayorRedirect { choice })
             }
             PendingHostDecision::StarpassPick { minions, dead_imp } => {
-                // Random among living minions.
+                // An active Scarlet Woman can be the only eligible successor.
                 let mut sorted = minions;
                 sorted.sort_by_key(|id| id.0);
                 let label = format!("starpass:c{}", self.night_cursor);

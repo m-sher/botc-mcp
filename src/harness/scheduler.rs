@@ -88,10 +88,8 @@ pub enum PlayerTask {
 ///
 /// `rotation` advances round-robin turns during discussion / nomination so each
 /// living player gets a turn to speak or nominate across successive cycles.
-/// `stall` is how many consecutive prior cycles the engine has sat on the *same*
-/// wait (see [`wait_signature`]); once it reaches [`STALL_ESCALATE`] the plan adds
-/// a host fallback so a non-acting player / stalled vote can't wedge the game.
-/// Returns an empty plan once the game has `Ended` (caller should stop ticking).
+/// `stall` counts elapsed intervals without progress. Night actions escalate
+/// at STALL_ESCALATE. Voting also requires a turn for every pending voter.
 pub fn plan_ticks(game: &Game, rotation: usize, stall: usize) -> Vec<SchedTarget> {
     match &game.phase {
         Phase::Lobby => vec![SchedTarget::Host(HostTask::StartGame)],
@@ -105,10 +103,7 @@ pub fn plan_ticks(game: &Game, rotation: usize, stall: usize) -> Vec<SchedTarget
                     detail: describe_pending_host(ph),
                 })]
             } else if let Some(w) = &game.pending_night {
-                // Tick only the woken seat. If it keeps failing to act, escalate to
-                // a host skip — HOST ONLY on the escalation tick: co-scheduling the
-                // player would race it (if the player finally acted first, the
-                // un-scoped skip_night_action would default the NEXT seat's wake).
+                // The host alone receives the fallback wake for this pending action.
                 if stall >= STALL_ESCALATE {
                     return vec![SchedTarget::Host(HostTask::SkipStuckWake { seat: w.seat })];
                 }
@@ -198,8 +193,7 @@ pub fn plan_ticks(game: &Game, rotation: usize, stall: usize) -> Vec<SchedTarget
                 // A stalled voter must not block the queue: each stalled cycle
                 // offers the NEXT pending voter, so everyone gets a turn before
                 // the host force-closes (which counts the missing as "no").
-                // HOST ONLY on the escalation tick — co-scheduling a voter with
-                // close_vote would race it and discard recovered votes.
+                // The host receives the closing wake after the voting window expires.
                 if stall >= voters.len().max(STALL_ESCALATE) {
                     return vec![SchedTarget::Host(HostTask::CloseVoting)];
                 }
@@ -222,9 +216,6 @@ pub fn plan_ticks(game: &Game, rotation: usize, stall: usize) -> Vec<SchedTarget
                     },
                 }]
             } else {
-                // No open vote: offer the nomination turn to living players who
-                // have not nominated today, one per tick. When everyone has had
-                // a fair chance and nothing changed (stall), the host ends the day.
                 let eligible: Vec<SeatId> = game
                     .seats
                     .iter()
@@ -247,18 +238,9 @@ pub fn plan_ticks(game: &Game, rotation: usize, stall: usize) -> Vec<SchedTarget
     }
 }
 
-/// A stable signature of what the engine is currently waiting on, for stall
-/// detection. `None` only in lobby / ended (nothing to escalate).
-///
-/// Discussion is keyed on the current round-robin speaker (`rotation`) so a mute
-/// or wrong-tool agent cannot freeze the table forever — same stall path as night
-/// wakes. Directed discussion wakes use `dir_wake:{seat}` instead.
-///
-/// The caller compares this cycle's signature to the previous one: same non-`None`
-/// signature => increment the stall count; otherwise reset it. Vote signatures
-/// include the vote/pass count so each landed vote resets the stall; the
-/// nominations-idle signature includes the nominator/nominee counts so each new
-/// nomination resets it.
+/// Identify the current wait for timed stall escalation. Voting tracks the
+/// number of responses. Idle nominations track the roster and nomination
+/// counts, so rotating an offer preserves progress through the lap.
 pub fn wait_signature(game: &Game, rotation: usize) -> Option<String> {
     match &game.phase {
         Phase::FirstNight { .. } | Phase::Night { .. } => {
@@ -293,7 +275,7 @@ pub fn wait_signature(game: &Game, rotation: usize) -> Option<String> {
             }
             let round = rotation / living.len();
             if round >= DISCUSSION_ROUNDS {
-                // Host should end the day — stall signature pins that wait.
+                // The host opens nominations after the discussion rounds.
                 return Some(format!("disc_end:{day}:{}", living.len()));
             }
             let speaker = living[rotation % living.len()];
@@ -745,8 +727,6 @@ mod tests {
         let below = plan_ticks(&g, 0, STALL_ESCALATE - 1);
         assert_eq!(below.len(), 1);
         assert!(matches!(below[0], SchedTarget::Player { .. }));
-        // At the threshold: HOST ONLY (co-scheduling the player would race the
-        // un-scoped skip_night_action onto the NEXT seat's wake).
         let at = plan_ticks(&g, 0, STALL_ESCALATE);
         assert_eq!(
             at,

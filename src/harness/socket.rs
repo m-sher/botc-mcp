@@ -361,23 +361,8 @@ fn invoke_await_turn(
     }))
 }
 
-/// Tools that advance day/night/turn state and are only legal when the live plan
-/// schedules this actor for a matching delivered wake (checked via [`WakeCoordinator::run_tool`]).
-///
-/// Deliberately NOT gated:
-/// - reads (`get_*`, `list_*`), `create_game`, `await_turn` — no turn to hold;
-/// - `night_action` — the engine already turn-gates it (`pending_night` →
-///   `NotYourWake`), so socket gating would only add lock-skew risk;
-/// - `say` — public table-talk; strict round-robin speaking is enforced by who
-///   is *woken*, not by rejecting out-of-turn chatter (directed `say.to` has its
-///   own wake), and gating it would block legitimate replies;
-/// - `day_action` (Slayer) — the rules allow it any time during the day;
-/// - `st_announce`, `host_queue_lie` — host prerogatives that do not advance a phase.
-///
-/// This is the mid-game phase-transition set — ungated, these let the Host end
-/// nominations or advance a phase out of turn. `nominate`/`vote` gating is a
-/// deliberate future extension left off here so player table dynamics are not
-/// tightened without a live game to validate against.
+/// Host transitions require a delivered wake that still matches the live plan.
+/// The engine validates player actions against the game state.
 fn turn_gated_tool(name: &str) -> bool {
     matches!(
         name,
