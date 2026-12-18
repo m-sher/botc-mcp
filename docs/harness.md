@@ -74,6 +74,25 @@ Without presets, switching to OpenRouter selects `openrouter/auto`. The results 
 the requested ID, including any routing suffix. For comparisons between specific models,
 choose explicit IDs since an automatic router may select different models across requests.
 
+Press **`t` during setup** to cycle the [reasoning setting](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)
+for every OpenRouter seat, including the host. Set `OPENROUTER_REASONING` to choose a startup value.
+
+| Value | Request per completion |
+| --- | --- |
+| `auto` (default) | Let the provider choose the reasoning budget |
+| `low`, `medium`, `high` | Request an effort level |
+| `1024`, `2048`, `4096` | Request that many reasoning tokens via `reasoning.max_tokens` |
+| `off` | Ask the provider to disable reasoning |
+
+Providers vary in which controls they honor. A wake may take several completions.
+The budget applies to each one separately. During a game, `t` toggles automatic agent recovery.
+
+Press **`h`** to see the selected agent's reasoning or summary if supplied.
+To save completed responses' reasoning for review, set `BOTC_REASONING_DIR` to an existing
+private directory before launch. The TUI creates one owner-only `<run-id>-<game-id>.jsonl`
+file there. These files can reveal hidden roles. Keep them private and outside the repository.
+By default the TUI keeps reasoning text in memory only.
+
 The proxy waits locally for a turn. On a wake it sends the prompt, recent interaction history
 and that seat's authorized game information to the [Chat Completions API](https://openrouter.ai/docs/api/reference/overview).
 **An OpenRouter host sends the Grimoire to the provider.** Player requests use the player's
@@ -95,6 +114,7 @@ session** (Host, P0, P1, …).
 | `↑` / `↓` | Move between rows (count row / Host / P0 / P1 / …) |
 | `←` / `→` or `m` / `M` | Change the focused row: player count 5–15, or that **session's model** |
 | `b` | Cycle the current session through Grok, Claude Code and OpenRouter |
+| `t` | Cycle reasoning for all OpenRouter seats |
 | `/` | Search the OpenRouter catalog or enter a model ID on an OpenRouter row |
 | `a` | Apply the focused backend and model to every session |
 | `Enter` | Create the game and launch the selected agents |

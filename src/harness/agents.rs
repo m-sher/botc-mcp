@@ -80,6 +80,8 @@ pub struct HarnessConfig {
     pub claude_model: String,
     pub openrouter_models: Vec<String>,
     pub openrouter_model: String,
+    pub openrouter_reasoning: super::openrouter::Reasoning,
+    pub reasoning_log: Option<Arc<Mutex<fs::File>>>,
     pub agent_mcp_bin: PathBuf,
     pub work_root: PathBuf,
     pub socket_path: PathBuf,
@@ -112,6 +114,8 @@ impl Default for HarnessConfig {
             claude_model: "claude-opus-5".into(),
             openrouter_models: Vec::new(),
             openrouter_model: "openrouter/auto".into(),
+            openrouter_reasoning: Default::default(),
+            reasoning_log: None,
             agent_mcp_bin: PathBuf::from("botc-agent-mcp"),
             work_root: PathBuf::from("/tmp/botc-harness"),
             socket_path: PathBuf::from("/tmp/botc-harness/engine.sock"),
@@ -1356,6 +1360,8 @@ fn configure_openrouter_command(bin: &Path, cfg: &HarnessConfig, agent: &LiveAge
         .arg(role)
         .arg("--openrouter-model")
         .arg(&agent.config.model)
+        .arg("--openrouter-reasoning")
+        .arg(cfg.openrouter_reasoning.label())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1475,6 +1481,11 @@ fn spawn_tick(
     let game_id = agent.config.game_id;
     let model = agent.config.model.clone();
     let agent_role_label = label.clone();
+    let mut reasoning_log = cfg
+        .reasoning_log
+        .clone()
+        .filter(|_| backend == Backend::OpenRouter);
+    let preset = cfg.openrouter_reasoning;
     // Backend-specific stream events indicate whether a session started.
     let session_established = Arc::new(AtomicBool::new(false));
     *running_flag.lock().unwrap() = true;
@@ -1486,7 +1497,7 @@ fn spawn_tick(
         thread::spawn(move || {
             use std::io::BufRead;
             let reader = std::io::BufReader::new(stdout);
-            // Process each streaming-json event as it arrives → live display + usage.
+            let mut thoughts = String::new();
             for line in reader.lines().map_while(Result::ok) {
                 if establishes_session_for(backend, &line) {
                     established.store(true, Ordering::SeqCst);
@@ -1519,6 +1530,22 @@ fn spawn_tick(
                         &u.game_total,
                         u.ticks_with_usage,
                     );
+                }
+                if let Some(file) = &reasoning_log {
+                    if let Some(text) = completed_thoughts(&mut thoughts, &line) {
+                        use std::io::Write;
+                        let record = serde_json::json!({"game_id":game_id,"agent":agent_role_label,
+                            "model":model,"reasoning":preset.label(),"text":text});
+                        let result = writeln!(file.lock().unwrap(), "{record}");
+                        if result.is_err() {
+                            reasoning_log = None;
+                            push_full_line(
+                                &mut log.lock().unwrap(),
+                                LineKind::System,
+                                "Reasoning log write failed".into(),
+                            );
+                        }
+                    }
                 }
                 apply_event_for(backend, &log, &line);
             }
@@ -1854,6 +1881,16 @@ pub fn parse_openrouter_stream_line_usage(line: &str) -> Option<TickUsage> {
     })
 }
 
+fn completed_thoughts(buffer: &mut String, line: &str) -> Option<String> {
+    let event: Value = serde_json::from_str(line).ok()?;
+    match event["type"].as_str()? {
+        "thought" => buffer.push_str(event["text"].as_str()?),
+        "usage" if !buffer.is_empty() => return Some(std::mem::take(buffer)),
+        _ => {}
+    }
+    None
+}
+
 fn apply_openrouter_stream_event(log: &Mutex<Vec<LogLine>>, line: &str) {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return;
@@ -2050,6 +2087,24 @@ mod tests {
     }
 
     #[test]
+    fn private_log_collects_only_completed_reasoning() {
+        let mut buffer = String::new();
+        for event in [
+            r#"{"type":"thought","text":"one"}"#,
+            r#"{"type":"thought","text":" two"}"#,
+            r#"{"type":"delta","text":"action"}"#,
+            r#"{"type":"status","text":"notice"}"#,
+        ] {
+            assert!(completed_thoughts(&mut buffer, event).is_none());
+        }
+        assert_eq!(
+            completed_thoughts(&mut buffer, r#"{"type":"usage"}"#).unwrap(),
+            "one two"
+        );
+        assert!(completed_thoughts(&mut buffer, r#"{"type":"usage"}"#).is_none());
+    }
+
+    #[test]
     fn openrouter_deltas_coalesce_within_each_request() {
         let log = Mutex::new(Vec::new());
         for (kind, text) in [
@@ -2140,6 +2195,8 @@ mod tests {
                 "player",
                 "--openrouter-model",
                 "provider/model",
+                "--openrouter-reasoning",
+                "auto",
             ]
         );
         assert!(cmd.get_envs().all(|(name, _)| name != "OPENROUTER_API_KEY"));

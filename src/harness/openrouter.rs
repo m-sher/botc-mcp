@@ -1,5 +1,6 @@
 //! OpenRouter's public chat catalog and authenticated text completions.
 
+use clap::ValueEnum;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
@@ -89,15 +90,65 @@ fn catalog(body: &Value) -> Result<Vec<String>, String> {
     Ok(ids)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum Reasoning {
+    #[default]
+    Auto,
+    Low,
+    Medium,
+    High,
+    #[value(name = "1024")]
+    Tokens1024,
+    #[value(name = "2048")]
+    Tokens2048,
+    #[value(name = "4096")]
+    Tokens4096,
+    Off,
+}
+
+impl Reasoning {
+    pub fn label(self) -> String {
+        self.to_possible_value().unwrap().get_name().to_owned()
+    }
+
+    pub fn next_choice(self) -> Self {
+        let choices = Self::value_variants();
+        let index = choices.iter().position(|v| *v == self).unwrap();
+        choices[(index + 1) % choices.len()]
+    }
+
+    fn parameters(self) -> Value {
+        let mut params = json!({"exclude":false});
+        match self {
+            Self::Auto => {}
+            Self::Off => params["enabled"] = json!(false),
+            Self::Low | Self::Medium | Self::High => params["effort"] = json!(self.label()),
+            Self::Tokens1024 => params["max_tokens"] = json!(1024),
+            Self::Tokens2048 => params["max_tokens"] = json!(2048),
+            Self::Tokens4096 => params["max_tokens"] = json!(4096),
+        }
+        params
+    }
+}
+
 pub type OnDelta<'a> = dyn FnMut(&str, &str) -> Result<(), String> + 'a;
 
 pub fn chat(
     model: &str,
     api_key: &str,
     messages: &[Value],
+    reasoning: Reasoning,
     on_delta: &mut OnDelta<'_>,
 ) -> Result<Value, String> {
-    complete(&client(110), API, model, api_key, messages, on_delta)
+    complete(
+        &client(110),
+        API,
+        model,
+        api_key,
+        messages,
+        reasoning,
+        on_delta,
+    )
 }
 
 fn complete(
@@ -106,6 +157,7 @@ fn complete(
     model: &str,
     api_key: &str,
     messages: &[Value],
+    reasoning: Reasoning,
     on_delta: &mut OnDelta<'_>,
 ) -> Result<Value, String> {
     if api_key.trim().is_empty() {
@@ -119,7 +171,7 @@ fn complete(
         agent
             .post(format!("{base}/chat/completions"))
             .header("Authorization", format!("Bearer {}", api_key.trim()))
-            .send_json(json!({"model": model, "messages": messages, "stream": true})),
+            .send_json(json!({"model": model, "messages": messages, "stream": true, "reasoning": reasoning.parameters()})),
     )?;
     if res
         .headers()
@@ -135,10 +187,22 @@ fn complete(
 }
 
 fn display(message: &Value, on_delta: &mut OnDelta<'_>) -> Result<(), String> {
-    for (field, kind) in [("reasoning", "thought"), ("content", "delta")] {
-        if let Some(text) = message[field].as_str().filter(|s| !s.is_empty()) {
-            on_delta(kind, text)?;
+    if let Some(text) = message["reasoning"].as_str().filter(|s| !s.is_empty()) {
+        on_delta("thought", text)?;
+    } else if let Some(details) = message["reasoning_details"].as_array() {
+        for detail in details {
+            let field = match detail["type"].as_str() {
+                Some("reasoning.text") => "text",
+                Some("reasoning.summary") => "summary",
+                _ => continue,
+            };
+            if let Some(text) = detail[field].as_str().filter(|s| !s.is_empty()) {
+                on_delta("thought", text)?;
+            }
         }
+    }
+    if let Some(text) = message["content"].as_str().filter(|s| !s.is_empty()) {
+        on_delta("delta", text)?;
     }
     Ok(())
 }
@@ -174,6 +238,61 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn reasoning_presets_round_trip_and_use_one_control() {
+        let mut preset = Reasoning::default();
+        for value in Reasoning::value_variants() {
+            assert_eq!(*value, preset);
+            assert_eq!(Reasoning::from_str(&preset.label(), false).unwrap(), preset);
+            let params = preset.parameters();
+            assert_eq!(params["exclude"], false);
+            match preset {
+                Reasoning::Auto => assert_eq!(params, json!({"exclude":false})),
+                Reasoning::Off => assert_eq!(params["enabled"], false),
+                _ => {
+                    assert_ne!(
+                        params["max_tokens"].is_number(),
+                        params["effort"].is_string()
+                    );
+                    assert_eq!(
+                        params["max_tokens"]
+                            .as_u64()
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| params["effort"].as_str().unwrap().into()),
+                        preset.label()
+                    );
+                }
+            }
+            preset = preset.next_choice();
+        }
+        assert_eq!(preset, Reasoning::Auto);
+    }
+
+    #[test]
+    fn readable_details_are_displayed_once_and_ciphertext_is_ignored() {
+        let mut msg = json!({"reasoning_details":[
+            {"type":"reasoning.text","text":"note"},
+            {"type":"reasoning.encrypted","data":"ciphertext"},
+            {"type":"reasoning.summary","summary":"summary"}
+        ]});
+        let mut seen = vec![];
+        let mut emit = |kind: &str, text: &str| {
+            seen.push(json!([kind, text]));
+            Ok(())
+        };
+        display(&msg, &mut emit).unwrap();
+        msg["reasoning"] = json!("combined");
+        display(&msg, &mut emit).unwrap();
+        assert_eq!(
+            json!(seen),
+            json!([
+                ["thought", "note"],
+                ["thought", "summary"],
+                ["thought", "combined"]
+            ])
+        );
+    }
 
     #[test]
     fn model_ids_preserve_variants_and_ignore_invalid_entries() {
@@ -272,7 +391,7 @@ data: [DONE]
                 .unwrap();
             let mut data = vec![0; size];
             request.read_exact(&mut data).unwrap();
-            let expected = json!({"stream":true,"model":"lab/future-model:free","messages":[{"role":"user","content":"test"}]});
+            let expected = json!({"stream":true,"reasoning":{"exclude":false},"model":"lab/future-model:free","messages":[{"role":"user","content":"test"}]});
             assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(), expected);
             let body = body.to_string();
             write!(stream, "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -288,6 +407,7 @@ data: [DONE]
             "lab/future-model:free",
             "test-key",
             &[json!({"role":"user","content":"test"})],
+            Reasoning::Auto,
             &mut |_, _| Ok(()),
         );
         server.join().unwrap();

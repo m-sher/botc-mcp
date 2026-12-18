@@ -95,6 +95,15 @@ fn valid_openrouter_id(model: &str) -> bool {
     })
 }
 
+fn open_reasoning_log(path: &std::path::Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
 fn openrouter_key_present() -> bool {
     std::env::var("OPENROUTER_API_KEY").is_ok_and(|key| !key.trim().is_empty())
 }
@@ -274,6 +283,16 @@ impl App {
             app.shuffle_models();
         } else {
             app.status = format!("All sessions: [openrouter] {}", app.cfg.openrouter_model);
+        }
+        if let Ok(value) = std::env::var("OPENROUTER_REASONING") {
+            use clap::ValueEnum;
+            match crate::harness::openrouter::Reasoning::from_str(value.trim(), true) {
+                Ok(preset) => app.cfg.openrouter_reasoning = preset,
+                Err(_) => {
+                    app.status =
+                        "Invalid OPENROUTER_REASONING. Using auto. Press t to change.".into()
+                }
+            }
         }
         app
     }
@@ -668,6 +687,13 @@ impl App {
             KeyCode::Char('s') | KeyCode::Char('S') if self.focus == Focus::Setup => {
                 self.shuffle_models();
             }
+            KeyCode::Char('t') if self.focus == Focus::Setup => {
+                self.cfg.openrouter_reasoning = self.cfg.openrouter_reasoning.next_choice();
+                self.status = format!(
+                    "All OpenRouter seats · reasoning per request: {} (provider dependent)",
+                    self.cfg.openrouter_reasoning.label()
+                );
+            }
             KeyCode::Char('/') if self.focus == Focus::Setup && self.setup_row >= 1 => {
                 if self.seat_choices[self.setup_row - 1].backend == Backend::OpenRouter {
                     self.open_model_picker();
@@ -971,6 +997,22 @@ impl App {
                 model: c.model,
                 backend: c.backend,
             });
+        }
+
+        if configs.iter().any(|c| c.backend == Backend::OpenRouter) {
+            if let Some(dir) = std::env::var_os("BOTC_REASONING_DIR").filter(|d| !d.is_empty()) {
+                let path = PathBuf::from(dir).join(format!("{}-{game_id}.jsonl", self.run_id));
+                match open_reasoning_log(&path) {
+                    Ok(file) => {
+                        self.cfg.reasoning_log = Some(Arc::new(std::sync::Mutex::new(file)))
+                    }
+                    Err(err) => {
+                        self.abort_partial_launch();
+                        self.status = format!("Cannot create private reasoning log: {err}");
+                        return;
+                    }
+                }
+            }
         }
 
         match AgentPool::prepare(&self.cfg, configs) {
@@ -1918,7 +1960,8 @@ fn draw_setup(f: &mut Frame, area: Rect, app: &App) {
     let focus_models = app.cfg.models_for(focus_backend);
     if focus_backend == Backend::OpenRouter {
         lines.push(Line::raw(format!(
-            "  OpenRouter: {} models · / search or type an ID · API key {}",
+            "  t reasoning (all): {} · / search {} models · API key {}",
+            app.cfg.openrouter_reasoning.label(),
             focus_models.len(),
             if openrouter_key_present() {
                 "set"
@@ -2665,6 +2708,19 @@ mod tests {
         assert!(!point_in_rect(r, 9, 5));
         assert!(!point_in_rect(r, 30, 5));
         assert!(!point_in_rect(r, 10, 13));
+    }
+
+    #[test]
+    fn reasoning_log_is_private_and_never_overwrites() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let file = open_reasoning_log(&path).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            open_reasoning_log(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

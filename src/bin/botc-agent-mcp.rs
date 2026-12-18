@@ -30,6 +30,8 @@ struct Args {
     /// Run a player or Storyteller with the specified OpenRouter chat model.
     #[arg(long, requires = "game_id")]
     openrouter_model: Option<String>,
+    #[arg(long, value_enum, default_value = "auto")]
+    openrouter_reasoning: botc_mcp::harness::openrouter::Reasoning,
 }
 
 fn main() {
@@ -64,7 +66,7 @@ fn main() {
                 openrouter::run(
                     &mut client,
                     &token,
-                    args.game_id,
+                    &args,
                     is_host,
                     model,
                     &kickoff,

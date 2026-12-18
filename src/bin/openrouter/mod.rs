@@ -26,7 +26,7 @@ const BOUND_FIELDS: &[&str] = &["token", "host_token", "player_token", "game_id"
 pub(super) fn run(
     client: &mut SocketClient,
     token: &str,
-    game_id: Option<u64>,
+    args: &super::Args,
     is_host: bool,
     model: &str,
     kickoff: &str,
@@ -36,13 +36,18 @@ pub(super) fn run(
         .ok()
         .filter(|key| !key.trim().is_empty())
         .ok_or("OPENROUTER_API_KEY is required")?;
-    let mut call =
-        |name: &str, arguments: Value| proxy_call(client, token, game_id, is_host, name, arguments);
+    let mut call = |name: &str, arguments: Value| {
+        proxy_call(client, token, args.game_id, is_host, name, arguments)
+    };
     let mut complete = |messages: &[Value], out: &mut dyn Write| {
         // Keep credentials out of process diagnostics.
-        openrouter::chat(model, &api_key, messages, &mut |kind, text| {
-            emit(out, json!({"type":kind, "text":text}))
-        })
+        openrouter::chat(
+            model,
+            &api_key,
+            messages,
+            args.openrouter_reasoning,
+            &mut |kind, text| emit(out, json!({"type":kind, "text":text})),
+        )
         .map_err(|error| {
             error
                 .replace(&api_key, "[redacted]")
