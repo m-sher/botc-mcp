@@ -224,6 +224,47 @@ The one-time **kickoff** still fans out to every agent (orientation only — the
 no talking); ongoing play is one turn at a time, so every speaker sees everything said before
 them and votes are cast in clockwise order like the tabletop game.
 
+## Strategy review
+
+The TUI automatically flags public player statements for review. It saves
+one line per accepted `say` in `botc-results.jsonl.strategies.jsonl`, or
+appends `.strategies.jsonl` to the path in `BOTC_RESULTS_LOG`. The local file
+contains full public statements, including unflagged ones, so the report can
+show context and calculate rates. It excludes private guesses, reasoning,
+tokens, role assignments and Storyteller messages. The leaderboard uses
+the separate results file.
+
+Run the report from the repository root.
+
+```sh
+cargo run --quiet --bin botc-strategies -- --summary
+cargo run --quiet --bin botc-strategies -- --tag rules_error_suspicion --context
+```
+
+| Candidate | What to check |
+| --- | --- |
+| `rules_error_suspicion` | Did a player use an alleged rules mistake to argue someone was evil, suspicious or worth voting against? Check whether other evidence was also offered. |
+| `rules_verification` | Did a player suggest consulting the rules or night sheet to settle a dispute? |
+| `rules_concession` | Did the speaker acknowledge or retract their own understanding of a rule? |
+
+The detector looks for English phrases in nearby sentences. A correction
+alone is insufficient for a suspicion flag. A flag establishes neither
+who was right nor whether anyone lied. Quoted accusations, changes of
+subject and indirect wording can produce false positives or missed cases.
+
+Each statement counts at most once per category and can match several.
+The denominator includes all public player statements for that model in
+the selected runs, including unfinished games. Seat-games count distinct
+seats that spoke in each game. Repeated arguments count again when the
+player makes a new statement. Use the run ID, game ID and event ID to
+identify each example. The `to` field records a public addressee, who may
+differ from the person accused.
+
+The report applies the current rules to saved speech. Use `--run` with a
+run ID prefix, `--model` with a model key from the summary, or `--jsonl` to
+export individual records. The default view shows matched passages.
+`--context` adds the full statement and up to three preceding statements.
+
 ## Results log (ranking corpus)
 
 Alongside the debug log, the TUI **appends** ranking-relevant outcomes to a JSONL file
@@ -239,7 +280,7 @@ line, schema field `v` (currently `1`). Survives quit; not under the deleted wor
 | `game_abort` | Quit before end | Filter incomplete runs |
 | `tick_usage` | Each headless tick with `end.usage` | Token spend + cumulative + optional context window |
 
-Chat and full tool traces are **not** in this file (see the debug log / action feed for those).
+See [Strategy review](#strategy-review) for public speech and the debug log for tool traces.
 
 Seat snapshots include `starting_character` and `starting_character_type` alongside the
 current `true_character` and `character_type`. Assignment history and the leaderboard's role

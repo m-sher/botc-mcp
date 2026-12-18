@@ -19,3 +19,6 @@ leaderboard/.dev.vars
 logs/
 leaderboard/aliases.json
 leaderboard/aliases.json.tmp
+
+# Local strategy review contains public table speech and model IDs.
+*.strategies.jsonl

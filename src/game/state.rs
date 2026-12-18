@@ -323,12 +323,15 @@ impl Game {
             self.pending_directed_wake = Some(target);
         }
 
-        self.public_log.push(PublicEvent::Chat {
-            seat,
-            name,
-            text,
-            to,
-        });
+        self.public_log.push_in_phase(
+            PublicEvent::Chat {
+                seat,
+                name,
+                text,
+                to,
+            },
+            &self.phase,
+        );
         Ok(())
     }
 

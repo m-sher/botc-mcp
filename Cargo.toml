@@ -19,6 +19,7 @@ name = "botc-agent-mcp"
 path = "src/bin/botc-agent-mcp.rs"
 
 [dependencies]
+regex-lite = "0.1"
 rand = "0.8"
 rand_chacha = "0.3"
 thiserror = "1"

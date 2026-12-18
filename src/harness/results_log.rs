@@ -19,7 +19,7 @@
 //! | `game_abort` | TUI quit mid-game | Incomplete run filtering |
 //! | `tick_usage` | Headless grok tick reports `usage` | Token spend / context growth |
 //!
-//! Chat / tool spam is intentionally **not** logged here.
+//! Public speech goes to a separate local strategy log.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -59,6 +59,7 @@ pub fn init() -> PathBuf {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    super::strategy::init(&path);
     let file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -456,7 +457,7 @@ pub fn log_game_abort(
 
 /// Process new public-log events since `cursor` (exclusive); returns new cursor.
 ///
-/// Emits `death` / `nomination` records. Logs actual deaths once, with event-time phase.
+/// Route public speech to strategy review and deaths and nominations to results.
 pub fn drain_public_events(
     run_id: &str,
     game_id: u64,
@@ -469,6 +470,20 @@ pub fn drain_public_events(
     for (id, ev) in events {
         last = id;
         match ev {
+            PublicEvent::Chat { seat, text, to, .. } => {
+                super::strategy::record(super::strategy::Statement {
+                    run_id: run_id.into(),
+                    game_id,
+                    event_id: id,
+                    seat: seat.0,
+                    to: to.map(|s| s.0),
+                    backend: backend_for_seat(agents, *seat),
+                    model: model_for_seat(agents, *seat),
+                    phase: event_phase_fields(game, id),
+                    text: text.clone(),
+                    flags: Vec::new(),
+                });
+            }
             PublicEvent::PlayerDied { .. } | PublicEvent::DiedInNight { .. } => {
                 for rec in death_records_from_public(run_id, game_id, game, agents, id) {
                     emit(rec);

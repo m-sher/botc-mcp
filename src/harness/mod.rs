@@ -17,6 +17,7 @@ pub mod proxy_acl;
 pub mod results_log;
 pub mod scheduler;
 pub mod socket;
+pub mod strategy;
 pub mod tui;
 pub mod wake;
 
