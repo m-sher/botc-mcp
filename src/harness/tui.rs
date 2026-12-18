@@ -145,6 +145,8 @@ enum View {
 struct App {
     view: View,
     guesses: guesses::Viewport,
+    split_guesses: guesses::Viewport,
+    hit_guesses: Rect,
     help: bool,
     help_scroll: u16,
     confirm_quit: bool,
@@ -269,6 +271,8 @@ impl App {
             focus: Focus::Setup,
             view: View::Overview,
             guesses: Default::default(),
+            split_guesses: Default::default(),
+            hit_guesses: Rect::default(),
             help: false,
             help_scroll: 0,
             confirm_quit: false,
@@ -566,6 +570,15 @@ impl App {
             }
             return;
         }
+        if self.view == View::Split && point_in_rect(self.hit_guesses, x, y) {
+            match m.kind {
+                MouseEventKind::ScrollUp => self.on_key(KeyCode::Char('[')),
+                MouseEventKind::ScrollDown => self.on_key(KeyCode::Char(']')),
+                MouseEventKind::Down(MouseButton::Left) => self.on_key(KeyCode::Char('5')),
+                _ => {}
+            }
+            return;
+        }
         if self.view == View::Guesses {
             match m.kind {
                 MouseEventKind::ScrollUp => self.on_key(KeyCode::Up),
@@ -826,10 +839,25 @@ impl App {
                 self.view = View::Overview;
                 self.board_scroll = None;
             }
-            KeyCode::Char('5') if monitor => self.view = View::Guesses,
+            KeyCode::Char('5') if monitor => {
+                if self.view == View::Split {
+                    self.guesses = self.split_guesses.clone();
+                }
+                self.view = View::Guesses;
+            }
             _ if monitor
                 && self.view == View::Guesses
                 && self.guesses.navigate(code, &self.wake) => {}
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('[' | ']')
+                if monitor && self.view == View::Split =>
+            {
+                let direction = match code {
+                    KeyCode::Char('[') => KeyCode::Up,
+                    KeyCode::Char(']') => KeyCode::Down,
+                    _ => code,
+                };
+                self.split_guesses.navigate(direction, &self.wake);
+            }
             KeyCode::Char('4') if monitor => {
                 self.view = View::Split;
                 self.board_scroll = None;
@@ -2445,8 +2473,16 @@ fn board_snapshot(app: &App) -> Option<BoardSnapshot> {
 }
 
 fn draw_monitor(f: &mut Frame, area: Rect, app: &mut App) {
+    let area = if app.view == View::Split {
+        guesses::draw(f, area, app)
+    } else {
+        area
+    };
     let [board, feed, stream] = match app.view {
-        View::Guesses => return guesses::draw(f, area, app),
+        View::Guesses => {
+            guesses::draw(f, area, app);
+            return;
+        }
         View::Overview => return table::draw(f, area, app),
         View::Split if area.width < 96 => {
             let [left, right] =

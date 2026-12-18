@@ -139,7 +139,7 @@ time since the active agent's last tool call and elapsed game time.
 | **1 Board** | Review true roles, the Drunk's face, reminders, ghost votes, token usage and nominations. |
 | **2 Calls** | Inspect engine calls. Click a row for arguments and results. Press `f` to filter out routine reads. |
 | **3 Agent** | Select a seat to read its stream and see token and reconnect counts. Press `h` to toggle thinking and `w` to follow the active agent. |
-| **4 Split** | See the board, calls and selected stream together. Below 96 columns, calls and the stream stack beside the board. |
+| **4 Split** | See the board, calls and selected stream above the latest morning guesses. Use **← →** for players and **[ ]** or the mouse wheel over the guesses for seats. Click the guesses to expand them. |
 | **5 Guesses** | Compare each player’s private guesses against the actual roles at dawn. |
 
 **The Table is an operator view.** Its Town square uses the public event log.

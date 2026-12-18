@@ -144,6 +144,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     );
     app.hit_agents = Rect::default();
     app.hit_feed = Rect::default();
+    app.hit_guesses = Rect::default();
     app.hit_stream = Rect::default();
     app.story_area = Rect::default();
     app.buttons.clear();
@@ -154,10 +155,12 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         );
         return;
     }
+    let compact_split =
+        app.view == View::Split && area.width < 61 && area.height == 13 && !app.confirm_quit;
     let [header, body, status, mut footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(1),
+        Constraint::Length(u16::from(!compact_split)),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -449,7 +452,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         vec![
             "0 or Esc         Table conversation and votes",
             "1 / 2 / 3        Board / calls / agent stream",
-            "4                Split view with all three panels",
+            "4                Split with live guesses · ← → players · [ ] seats",
             "5                Private guesses · ← → players · [ ] day",
             "w                Follow the active agent",
             "Tab / Shift+Tab  Next / previous agent",
@@ -607,6 +610,28 @@ mod tests {
             let mut store = app.store.lock().unwrap();
             let game = store.get_mut(id).unwrap();
             app.wake.submit_guesses(game,actor,None,&serde_json::json!({"day":1,"roles":["Mayor","Fortune Teller","Spy","Imp","Monk"]})).unwrap();
+        }
+        press(&mut app, key('4'));
+        for (width, height) in [(120, 30), (80, 24), (38, 13)] {
+            let rows = screen(&mut app, width, height);
+            let panel = &rows[app.hit_guesses.y as usize..app.hit_guesses.bottom() as usize];
+            assert!(panel[0].contains("Day 1 · 1/5"));
+            assert!(panel.iter().any(|r| r.contains("✓ Mayor")));
+            for other in [app.hit_feed, app.hit_stream, app.hit_agents] {
+                assert!(other.height >= 3 && other.bottom() <= app.hit_guesses.y);
+            }
+            if width >= 80 {
+                assert!(panel[1].contains("P4"));
+                assert!(panel.last().unwrap().contains("Monk"));
+            }
+        }
+        app.on_key(KeyCode::Char(']'));
+        assert!(screen(&mut app, 38, 13).join("\n").contains("Fortune"));
+        app.on_key(KeyCode::Right);
+        assert!(!screen(&mut app, 38, 13).join("\n").contains("Fortune"));
+        {
+            let mut store = app.store.lock().unwrap();
+            let game = store.get_mut(id).unwrap();
             game.seats[0].true_character = Some(Character::Imp);
             game.phase = Phase::Day {
                 day: 2,
@@ -614,6 +639,11 @@ mod tests {
             };
         }
         let wake = app.wake.await_turn(&app.store, actor, "P0", Duration::ZERO);
+        let live = screen(&mut app, 100, 26);
+        assert!(live[app.hit_guesses.y as usize].contains("Day 2 · 0/5"));
+        let y = app.hit_guesses.y;
+        click(&mut app, y);
+        assert!(app.view == View::Guesses);
         assert!(wake["prompt"].as_str().unwrap().contains("P0=Mayor"));
         let today = screen(&mut app, 100, 26).join("\n");
         assert!(today.contains("Day 2   0/5") && today.contains("P0    Imp"));
