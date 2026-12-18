@@ -25,6 +25,15 @@ pub enum Phase {
 }
 
 impl Phase {
+    /// Night order depends on hidden characters. Only expose the night number.
+    pub fn public_name(&self) -> String {
+        match self {
+            Self::FirstNight { .. } => "FirstNight".into(),
+            Self::Night { night, .. } => format!("Night {{ night: {night} }}"),
+            Self::Lobby | Self::Day { .. } | Self::Ended { .. } => format!("{self:?}"),
+        }
+    }
+
     /// Night queue cursor when in FirstNight / Night; otherwise `None`.
     pub fn cursor_if_night(&self) -> Option<usize> {
         match self {

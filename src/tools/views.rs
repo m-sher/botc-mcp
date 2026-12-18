@@ -115,12 +115,19 @@ impl HostDecisionView {
                 seat,
                 ability,
                 reason,
+                payload,
                 ..
-            } => Self {
-                kind: "night_info".into(),
-                detail: format!("{ability} for seat {} ({reason})", seat.0),
-                seats: vec![*seat],
-            },
+            } => {
+                let mut detail = format!("{ability} for seat {} ({reason})", seat.0);
+                if let Some(choice) = payload {
+                    detail.push_str(&format!(", {}", choice.target_summary()));
+                }
+                Self {
+                    kind: "night_info".into(),
+                    detail,
+                    seats: vec![*seat],
+                }
+            }
         }
     }
 }

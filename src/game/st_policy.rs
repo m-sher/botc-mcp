@@ -72,6 +72,16 @@ pub enum NightInfoPayload {
     PickOne { target: SeatId },
 }
 
+impl NightInfoPayload {
+    /// Submitted choices are private to the Storyteller and the acting player.
+    pub fn target_summary(&self) -> String {
+        match self {
+            Self::PickOne { target } => format!("target seat {}", target.0),
+            Self::PickTwo { a, b } => format!("target seats {} and {}", a.0, b.0),
+        }
+    }
+}
+
 /// Explicit host resolution for [`PendingHostDecision`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostDecision {

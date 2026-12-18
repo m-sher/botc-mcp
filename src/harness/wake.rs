@@ -797,7 +797,7 @@ fn fmt_public_event(e: &crate::comms::PublicEvent) -> String {
 }
 
 fn public_summary(game: &Game) -> (String, String) {
-    let phase = format!("{:?}", game.phase);
+    let phase = game.phase.public_name();
     // Player-facing roster: publicly-known alive so a night kill isn't leaked
     // into a later night-order agent's prompt before the dawn announcement.
     let living: Vec<_> = game

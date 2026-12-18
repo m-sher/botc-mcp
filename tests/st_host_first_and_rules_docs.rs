@@ -349,6 +349,60 @@ fn host_state_exposes_st_choice_mode() {
 }
 
 #[test]
+fn public_night_phase_hides_cursor_and_only_host_sees_submitted_targets() {
+    use botc_mcp::game::{NightActionPayload, NightInfoPayload, NightStep, PendingHostDecision};
+    use botc_mcp::tools::get_public_state;
+    let (mut g, host, players) = start_scripted(
+        81,
+        vec![
+            RoleAssignment::normal(SeatId(0), Character::FortuneTeller),
+            RoleAssignment::normal(SeatId(1), Character::Imp),
+            RoleAssignment::normal(SeatId(2), Character::Soldier),
+            RoleAssignment::normal(SeatId(3), Character::Baron),
+            RoleAssignment::normal(SeatId(4), Character::Monk),
+        ],
+        |_| {},
+    );
+    let public = get_public_state(&g, &players[1]).unwrap();
+    assert_eq!(public.phase, "FirstNight");
+    g.night_action(
+        &players[0],
+        NightActionPayload::PickTwo {
+            a: SeatId(1),
+            b: SeatId(3),
+        },
+    )
+    .unwrap();
+    let decision = get_host_state(&g, &host).unwrap().pending_host.unwrap();
+    assert!(decision.detail.contains("target seats 1 and 3"));
+    assert!(get_host_state(&g, &players[1]).is_err());
+    assert_eq!(
+        public.phase,
+        get_public_state(&g, &players[1]).unwrap().phase
+    );
+    g.pending_host = Some(PendingHostDecision::NightInfo {
+        seat: SeatId(4),
+        step: NightStep::Ravenkeeper { seat: SeatId(4) },
+        ability: "Ravenkeeper".into(),
+        reason: "registration".into(),
+        payload: Some(NightInfoPayload::PickOne { target: SeatId(2) }),
+    });
+    assert!(get_host_state(&g, &host)
+        .unwrap()
+        .pending_host
+        .unwrap()
+        .detail
+        .contains("target seat 2"));
+    for cursor in [0, 8] {
+        g.phase = Phase::Night { night: 3, cursor };
+        assert_eq!(
+            get_public_state(&g, &players[1]).unwrap().phase,
+            "Night { night: 3 }"
+        );
+    }
+}
+
+#[test]
 fn mayor_default_needs_a_legal_redirect_for_a_no_death_night() {
     use botc_mcp::game::NightActionPayload;
     for mode in [StChoiceMode::Random, StChoiceMode::HostFirst] {

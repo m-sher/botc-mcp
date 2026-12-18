@@ -114,7 +114,7 @@ pub fn start_game(game: &mut Game, host: &Token, opts: StartOpts) -> Result<(), 
 pub fn get_public_state(game: &Game, token: &Token) -> Result<PublicStateView, ToolError> {
     game.tokens.resolve(token).ok_or(ToolError::Unauthorized)?;
     Ok(PublicStateView {
-        phase: format!("{:?}", game.phase),
+        phase: game.phase.public_name(),
         seats: game.public_seats(),
         winner: game.winner,
         directed_say_cap: crate::game::DIRECTED_SAY_CAP,

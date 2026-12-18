@@ -404,12 +404,17 @@ fn describe_pending_host(ph: &PendingHostDecision) -> String {
             seat,
             ability,
             reason,
+            payload,
             ..
         } => format!(
-            "P{} (playing {ability}) must receive their night information now (reason: {reason}). \
+            "P{} (playing {ability}) must receive their night information now (reason: {reason}).{} \
              Provide it with `host_decide` (the private text they learn), or call `skip_night_action` \
              to have the engine generate valid default info for them. Either one advances the night.",
-            seat.0
+            seat.0,
+            payload
+                .as_ref()
+                .map(|p| format!(" Submitted choice: {}.", p.target_summary()))
+                .unwrap_or_default()
         ),
         PendingHostDecision::MayorRedirect {
             mayor,
