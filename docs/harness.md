@@ -91,8 +91,9 @@ Team colours match setup (Townsfolk green, Outsider yellow, Minion/Demon red). B
 | Key / mouse | Action |
 | --- | --- |
 | `Tab` / `Shift+Tab` / **click board row** | Select agent stream (resets to live tail) |
-| `Space` | Advance **one turn** manually — ticks the agent(s) the engine is waiting on (only when idle) |
-| `t` | Toggle **auto-advance** — next turn when all agents go idle |
+| `Space` | Nudge waiters and respawn stopped sessions within their reconnect budget |
+| `t` | Toggle automatic respawning of stopped sessions |
+| `r` | Reset the selected stopped agent's reconnect cap and retry it |
 | `f` | Feed filter: **all actions ↔ game-only** |
 | `h` / **click stream** | Expand/collapse **thinking** for the selected agent (default: collapsed) |
 | **click feed row** | Expand/collapse that action: full args (tokens redacted) + result/error |

@@ -556,6 +556,14 @@ impl App {
                 self.auto_tick = !self.auto_tick;
                 self.status = format!("auto_tick={}", self.auto_tick);
             }
+            KeyCode::Char('r') if self.agents.is_some() => {
+                let pool = self.agents.as_mut().unwrap();
+                if pool.reset_reconnect_cap(self.selected_agent) {
+                    self.maintain_sessions();
+                } else {
+                    self.status = "Selected agent has not reached the reconnect cap.".into();
+                }
+            }
             // Toggle the feed filter: all actions ↔ game-only.
             KeyCode::Char('f') if self.agents.is_some() => {
                 self.feed_filter = match self.feed_filter {
@@ -958,40 +966,33 @@ impl App {
 
         self.last_tick = Instant::now();
         if let Some(pool) = self.agents.as_mut() {
-            match pool.ensure_alive() {
-                Ok(report) if !report.capped.is_empty() => {
-                    self.auto_tick = false;
-                    self.status = format!(
-                        "auto-respawn stopped: {} hit reconnect cap (t=resume). plan=[{}]",
-                        report.capped.join(","),
-                        plan_dbg.join(", ")
-                    );
-                    crate::dlog!(
-                        "MAINTAIN ensure_alive capped=[{}] respawned={}",
-                        report.capped.join(","),
-                        report.respawned
-                    );
-                }
-                Ok(report) if report.respawned > 0 => {
-                    self.status = format!(
-                        "Respawned {} agent session(s) into await_turn loop.",
-                        report.respawned
-                    );
-                    crate::dlog!("MAINTAIN ensure_alive respawned {}", report.respawned);
-                }
-                Ok(_) => {
-                    let waiting = self.wake.waiting_labels();
-                    self.status = format!(
-                        "Continuous · plan=[{}] · waiting=[{}]",
-                        plan_dbg.join(", "),
-                        waiting.join(", ")
-                    );
-                }
-                Err(e) => {
-                    self.auto_tick = false;
-                    self.status = format!("respawn error (auto stopped): {e}");
-                    crate::dlog!("MAINTAIN ensure_alive ERROR {e}");
-                }
+            let report = pool.ensure_alive();
+            if !report.capped.is_empty() || !report.errors.is_empty() {
+                self.status = format!(
+                    "Respawned {} · capped=[{}] (select + r to retry) · errors=[{}]",
+                    report.respawned,
+                    report.capped.join(","),
+                    report.errors.join(", ")
+                );
+                crate::dlog!(
+                    "MAINTAIN ensure_alive capped=[{}] errors=[{}] respawned={}",
+                    report.capped.join(","),
+                    report.errors.join(", "),
+                    report.respawned
+                );
+            } else if report.respawned > 0 {
+                self.status = format!(
+                    "Respawned {} agent session(s) into await_turn loop.",
+                    report.respawned
+                );
+                crate::dlog!("MAINTAIN ensure_alive respawned {}", report.respawned);
+            } else {
+                let waiting = self.wake.waiting_labels();
+                self.status = format!(
+                    "Continuous · plan=[{}] · waiting=[{}]",
+                    plan_dbg.join(", "),
+                    waiting.join(", ")
+                );
             }
         }
     }

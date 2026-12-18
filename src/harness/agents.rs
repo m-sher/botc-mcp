@@ -670,7 +670,7 @@ pub struct LiveAgent {
     pub session_started: Arc<Mutex<bool>>,
     /// Token spend + context window (updated each tick).
     pub usage: Arc<Mutex<AgentUsage>>,
-    /// How many times this seat was respawned after an unexpected exit.
+    /// Reconnect attempts since the start of play or the last explicit budget reset.
     pub reconnects: u32,
     child: Arc<ChildSlot>,
 }
@@ -679,6 +679,8 @@ pub struct AgentPool {
     pub agents: Vec<LiveAgent>,
     pub cfg: HarnessConfig,
 }
+
+const MAX_RECONNECTS: u32 = 8;
 
 /// Result of attempting to tick one agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -857,8 +859,7 @@ impl AgentPool {
     /// `await_turn` sessions can recover.
     ///
     /// Caps respawns per agent so a crash-loop cannot burn tokens forever.
-    pub fn ensure_alive(&mut self) -> std::io::Result<EnsureAliveReport> {
-        const MAX_RECONNECTS: u32 = 8;
+    pub fn ensure_alive(&mut self) -> EnsureAliveReport {
         let mut report = EnsureAliveReport::default();
         for agent in &mut self.agents {
             if *agent.running.lock().unwrap() {
@@ -876,10 +877,27 @@ impl AgentPool {
                     report.respawned += 1;
                 }
                 Ok(TickOutcome::SkippedStillRunning) => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    agent.reconnects = agent.reconnects.saturating_add(1);
+                    report
+                        .errors
+                        .push(format!("{}: {e}", agent_label(&agent.config.role)));
+                }
             }
         }
-        Ok(report)
+        report
+    }
+
+    /// Restore the selected stopped agent's reconnect budget after an operator retry.
+    pub fn reset_reconnect_cap(&mut self, index: usize) -> bool {
+        let Some(agent) = self.agents.get_mut(index) else {
+            return false;
+        };
+        if *agent.running.lock().unwrap() || agent.reconnects < MAX_RECONNECTS {
+            return false;
+        }
+        agent.reconnects = 0;
+        true
     }
 }
 
@@ -889,6 +907,8 @@ pub struct EnsureAliveReport {
     pub respawned: usize,
     /// Agent labels that hit the reconnect cap and were not respawned.
     pub capped: Vec<String>,
+    /// Spawn failures for individual agents. Other agents are still processed.
+    pub errors: Vec<String>,
 }
 
 impl Drop for AgentPool {
@@ -2436,6 +2456,49 @@ Available models:
         assert!(root.join("host/agent.token").exists());
         drop(pool); // Drop → stop_all → remove work root
         assert!(!root.exists(), "work root should be removed on stop");
+    }
+
+    #[test]
+    fn capped_or_failed_session_does_not_prevent_other_reconnects() {
+        let root = std::env::temp_dir().join(format!("botc-reconnect-{}", uuid::Uuid::new_v4()));
+        let cfg = HarnessConfig {
+            work_root: root.clone(),
+            socket_path: root.join("engine.sock"),
+            grok_bin: "/bin/true".into(),
+            claude_bin: root.join("missing-claude"),
+            ..Default::default()
+        };
+        let configs = [
+            (AgentRole::Host, Backend::Grok),
+            (AgentRole::Player { seat: SeatId(0) }, Backend::Claude),
+            (AgentRole::Player { seat: SeatId(1) }, Backend::Grok),
+        ]
+        .into_iter()
+        .map(|(role, backend)| AgentConfig {
+            role,
+            backend,
+            display_name: agent_label(&role),
+            token: "tok".into(),
+            game_id: 1,
+            model: "test".into(),
+        })
+        .collect();
+        let mut pool = AgentPool::prepare(&cfg, configs).unwrap();
+        pool.agents[0].reconnects = MAX_RECONNECTS;
+
+        let report = pool.ensure_alive();
+        assert_eq!(report.capped, ["Host"]);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.respawned, 1);
+        assert_eq!(pool.agents[0].reconnects, MAX_RECONNECTS);
+        assert_eq!(pool.agents[1].reconnects, 1);
+        assert_eq!(pool.agents[2].reconnects, 1);
+
+        assert!(pool.reset_reconnect_cap(0));
+        assert_eq!(pool.agents[0].reconnects, 0);
+        assert!(!pool.reset_reconnect_cap(1));
+        let _ = pool.ensure_alive();
+        assert_eq!(pool.agents[0].reconnects, 1);
     }
 
     /// Waiter must not hold the slot lock across a blocking wait, or
