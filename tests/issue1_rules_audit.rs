@@ -124,49 +124,74 @@ fn two_empaths_real_and_drunk_face_both_wake() {
 /// Drunk face Ravenkeeper dies at night → gets wake.
 #[test]
 fn drunk_face_ravenkeeper_dies_at_night_wakes() {
-    let (mut g, host, tokens) = start_scripted(
-        51,
-        0,
-        vec![
-            RoleAssignment::drunk(SeatId(0), Character::Ravenkeeper).unwrap(),
-            RoleAssignment::normal(SeatId(1), Character::Soldier),
-            RoleAssignment::normal(SeatId(2), Character::Chef),
-            RoleAssignment::normal(SeatId(3), Character::Poisoner),
-            RoleAssignment::normal(SeatId(4), Character::Imp),
-        ],
-    );
-    to_day1(&mut g, &host);
-    // Enter night 2 via host end path: open noms, no execution.
-    open_nominations(&mut g, &host).unwrap();
-    botc_mcp::tools::end_nominations(&mut g, &host).unwrap();
-    assert!(matches!(g.phase, Phase::Night { night: 2, .. }));
+    for mode in ["host", "skip", "queued"] {
+        let (mut g, host, tokens) = start_scripted(
+            51,
+            0,
+            vec![
+                RoleAssignment::drunk(SeatId(0), Character::Ravenkeeper).unwrap(),
+                RoleAssignment::normal(SeatId(1), Character::Soldier),
+                RoleAssignment::normal(SeatId(2), Character::Chef),
+                RoleAssignment::normal(SeatId(3), Character::Poisoner),
+                RoleAssignment::normal(SeatId(4), Character::Imp),
+            ],
+        );
+        to_day1(&mut g, &host);
+        // Enter night 2 via host end path: open noms, no execution.
+        open_nominations(&mut g, &host).unwrap();
+        botc_mcp::tools::end_nominations(&mut g, &host).unwrap();
+        assert!(matches!(g.phase, Phase::Night { night: 2, .. }));
 
-    // Advance to Imp kill (skip host-first night-info pauses).
-    loop {
-        if g.pending_host.is_some() {
-            skip_night_action(&mut g, &host).unwrap();
-            continue;
+        // Advance to Imp kill (skip host-first night-info pauses).
+        loop {
+            if g.pending_host.is_some() {
+                skip_night_action(&mut g, &host).unwrap();
+                continue;
+            }
+            let p = g.pending_night.as_ref().expect("pending");
+            match p.step {
+                NightStep::DemonKill { .. } => break,
+                _ => skip_night_action(&mut g, &host).unwrap(),
+            }
         }
-        let p = g.pending_night.as_ref().expect("pending");
-        match p.step {
-            NightStep::DemonKill { .. } => break,
-            _ => skip_night_action(&mut g, &host).unwrap(),
+        botc_mcp::tools::night_action(
+            &mut g,
+            &tokens[4],
+            NightActionPayload::PickOne { target: SeatId(0) },
+        )
+        .unwrap();
+
+        assert!(!g.seats[0].alive, "Drunk-face RK should have died to Imp");
+        let pending = g.pending_night.as_ref().expect("RK wake pending");
+        assert!(
+            matches!(pending.step, NightStep::Ravenkeeper { seat: SeatId(0) }),
+            "expected Ravenkeeper wake for face-RK, got {:?}",
+            pending.step
+        );
+        if mode == "queued" {
+            g.host_lie_queue.push_back("You are the Drunk.".into());
         }
+        g.night_action(
+            &tokens[0],
+            NightActionPayload::PickOne { target: SeatId(0) },
+        )
+        .unwrap();
+        match mode {
+            "host" => g
+                .host_decide(
+                    &host,
+                    botc_mcp::game::HostDecision::NightInfo {
+                        text: "You are the Drunk.".into(),
+                    },
+                )
+                .unwrap(),
+            "skip" => g.skip_night_action(&host).unwrap(),
+            _ => (),
+        }
+        assert!(g.private_inboxes.since(SeatId(0), 0).iter().any(|(_, msg)| {
+            matches!(msg, PrivateMessage::NightResult { text } if text.ends_with("is the Ravenkeeper."))
+        }), "self-read failed for {mode}");
     }
-    botc_mcp::tools::night_action(
-        &mut g,
-        &tokens[4],
-        NightActionPayload::PickOne { target: SeatId(0) },
-    )
-    .unwrap();
-
-    assert!(!g.seats[0].alive, "Drunk-face RK should have died to Imp");
-    let pending = g.pending_night.as_ref().expect("RK wake pending");
-    assert!(
-        matches!(pending.step, NightStep::Ravenkeeper { seat: SeatId(0) }),
-        "expected Ravenkeeper wake for face-RK, got {:?}",
-        pending.step
-    );
 }
 
 /// Poisoned true Ravenkeeper also wakes (disabled path).

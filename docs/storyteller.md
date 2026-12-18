@@ -62,5 +62,6 @@ Other players must not see those contents.
 - Never tell a Drunk seat they are the Drunk.
 - Private role tools and briefings show only the Townsfolk face.
 - Still run face-schedule wakes; give false info as needed; resolve no real effect.
-- True character remains Drunk for Grimoire and for abilities that learn characters.
+- True character remains Drunk for the Grimoire and for other players’ abilities that learn characters.
+- A Drunk with a Ravenkeeper face who chooses themself sees Ravenkeeper. This also applies to queued and host-authored results.
 

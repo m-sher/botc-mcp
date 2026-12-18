@@ -566,6 +566,19 @@ impl Game {
                 self.advance_after_host_decision();
                 Ok(())
             }
+            // A Drunk Ravenkeeper self-read must preserve the face even when
+            // the Storyteller authors the result. Use the same path as a skip.
+            (
+                PendingHostDecision::NightInfo {
+                    seat,
+                    step: NightStep::Ravenkeeper { .. },
+                    payload: Some(NightInfoPayload::PickOne { target }),
+                    ..
+                },
+                HostDecision::NightInfo { .. },
+            ) if seat == target && self.seats[seat.0 as usize].is_drunk_outsider => {
+                self.apply_default_host_decision()
+            }
             (PendingHostDecision::NightInfo { seat, .. }, HostDecision::NightInfo { text }) => {
                 self.pending_host = None;
                 let msg = PrivateMessage::NightResult { text: text.clone() };

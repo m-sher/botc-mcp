@@ -1,6 +1,6 @@
 //! Night info ability resolution (§9.6) + false info when disabled (§11.1).
 
-use rand::seq::SliceRandom;
+use rand::seq::{IteratorRandom, SliceRandom};
 use rand::Rng;
 
 use crate::comms::PrivateMessage;
@@ -9,6 +9,7 @@ use crate::game::ids::SeatId;
 use crate::game::night::NightActionPayload;
 use crate::game::phase::NightStep;
 use crate::game::state::Game;
+use crate::game::Seat;
 use crate::roles::{
     all_demons, all_minions, all_outsiders, all_townsfolk, Character, CharacterType,
 };
@@ -312,7 +313,7 @@ fn resolve_spy(game: &mut Game, seat: SeatId) -> Result<NightEffect, GameError> 
     let text = if disabled {
         let label = stream_label(game, "spy_lie");
         let mut rng = game.rng.substream(&label);
-        format_fake_grimoire(game, &mut rng)
+        format_fake_grimoire(game, seat, &mut rng)?
     } else {
         format_true_grimoire(game)
     };
@@ -320,70 +321,115 @@ fn resolve_spy(game: &mut Game, seat: SeatId) -> Result<NightEffect, GameError> 
 }
 
 fn format_true_grimoire(game: &Game) -> String {
-    let mut lines = vec!["Spy: Grimoire".to_string()];
-    for s in &game.seats {
-        lines.push(format_grimoire_seat_line(
-            &s.display_name,
-            s.id,
-            s.alive,
-            s.true_character,
-            s.poisoned,
-            s.believed_character,
-        ));
-    }
-    lines.join("\n")
+    format_grimoire(
+        &game.seats,
+        game.red_herring,
+        &game.deaths_tonight,
+        game.executed_today,
+    )
 }
 
-fn format_fake_grimoire(game: &Game, rng: &mut impl Rng) -> String {
-    let pool: Vec<Character> = all_townsfolk()
+fn format_fake_grimoire(game: &Game, spy: SeatId, rng: &mut impl Rng) -> Result<String, GameError> {
+    // Deal a separate fictional bag. Never copy reminder flags from real seats.
+    let seed = crate::rng::SeededRng::from_seed(rng.gen());
+    let bag = crate::game::setup::build_bag(&seed, game.seats.len() as u8)?;
+    let mut seats: Vec<_> = game
+        .seats
         .iter()
-        .chain(all_outsiders().iter())
-        .chain(all_minions().iter())
-        .chain(all_demons().iter())
-        .copied()
+        .zip(bag.assignments)
+        .map(|(real, role)| {
+            let mut s = Seat::new(real.id, &real.display_name);
+            s.alive = real.alive;
+            s.true_character = Some(role.true_character);
+            s.believed_character = role.believed_character;
+            s
+        })
         .collect();
-    let mut lines = vec!["Spy: Grimoire".to_string()];
-    for s in &game.seats {
-        // Keep name/alive/poisoned shape; scramble character tokens.
-        let fake_char = *pool.choose(rng).unwrap_or(&Character::Soldier);
-        // Occasionally invent a believed face for variety.
-        let believed = if rng.gen_bool(0.2) {
-            Some(*pool.choose(rng).unwrap_or(&Character::Soldier))
-        } else {
-            None
-        };
-        lines.push(format_grimoire_seat_line(
-            &s.display_name,
-            s.id,
-            s.alive,
-            Some(fake_char),
-            s.poisoned,
-            believed,
-        ));
+
+    // Keep the viewer's own token plausible. Move the displaced token and its
+    // red herring together when swapping the fictional Minion into that seat.
+    let minion = seats
+        .iter()
+        .position(|s| s.true_character == Some(Character::Spy))
+        .or_else(|| {
+            seats.iter().position(|s| {
+                s.true_character
+                    .is_some_and(|c| c.character_type() == CharacterType::Minion)
+            })
+        })
+        .ok_or(GameError::IllegalAction("missing Minion in Spy bag"))?;
+    let viewer = spy.0 as usize;
+    seats[minion].true_character = seats[viewer].true_character;
+    seats[minion].believed_character = seats[viewer].believed_character;
+    seats[viewer].true_character = Some(Character::Spy);
+    seats[viewer].believed_character = None;
+    let red = bag
+        .red_herring
+        .map(|id| if id == spy { seats[minion].id } else { id });
+    if seats
+        .iter()
+        .any(|s| s.alive && s.true_character == Some(Character::Poisoner))
+    {
+        if let Some(target) = seats.iter_mut().filter(|s| s.id != spy).choose(rng) {
+            target.poisoned = true;
+        }
     }
-    lines.join("\n")
+    if matches!(game.phase, crate::game::Phase::Night { .. }) {
+        if let Some(monk) = seats
+            .iter()
+            .find(|s| s.alive && s.true_character == Some(Character::Monk))
+            .map(|s| s.id)
+        {
+            if let Some(target) = seats
+                .iter_mut()
+                .filter(|s| s.id != monk && s.alive)
+                .choose(rng)
+            {
+                target.monk_protected_tonight = true;
+            }
+        }
+    }
+    Ok(format_grimoire(&seats, red, &[], None))
 }
 
-fn format_grimoire_seat_line(
-    name: &str,
-    id: SeatId,
-    alive: bool,
-    true_character: Option<Character>,
-    poisoned: bool,
-    believed: Option<Character>,
+fn format_grimoire(
+    seats: &[Seat],
+    red: Option<SeatId>,
+    deaths: &[SeatId],
+    executed: Option<SeatId>,
 ) -> String {
-    let char_name = true_character
-        .map(|c| c.display_name())
-        .unwrap_or("unknown");
-    let alive_s = if alive { "alive" } else { "dead" };
-    let mut line = format!(
-        "- {name} (seat {}): {alive_s}, {char_name}, poisoned={poisoned}",
-        id.0
-    );
-    if let Some(b) = believed {
-        line.push_str(&format!(", believed={}", b.display_name()));
+    let mut lines = vec!["Spy: Grimoire".to_string()];
+    for s in seats {
+        let name = s
+            .true_character
+            .map(|c| c.display_name())
+            .unwrap_or("unknown");
+        let life = if s.alive { "alive" } else { "dead" };
+        let mut line = format!(
+            "- {} (seat {}): {life}, {name}, poisoned={}",
+            s.display_name, s.id.0, s.poisoned
+        );
+        if let Some(face) = s.believed_character {
+            line.push_str(&format!(", believed={}", face.display_name()));
+        }
+        if let Some(master) = s.butler_master {
+            line.push_str(&format!(", butler_master={}", master.0));
+        }
+        for (active, marker) in [
+            (red == Some(s.id), "red_herring"),
+            (s.monk_protected_tonight, "monk_protected_tonight"),
+            (s.slayer_used, "slayer_used"),
+            (s.virgin_ability_used, "virgin_ability_used"),
+            (deaths.contains(&s.id), "died_tonight"),
+            (executed == Some(s.id), "executed_today"),
+        ] {
+            if active {
+                line.push_str(&format!(", {marker}=true"));
+            }
+        }
+        lines.push(line);
     }
-    line
+    lines.join("\n")
 }
 
 fn resolve_washerwoman(game: &mut Game, seat: SeatId) -> Result<NightEffect, GameError> {
@@ -654,15 +700,18 @@ fn resolve_ravenkeeper(
     let NightActionPayload::PickOne { target } = payload else {
         return Err(GameError::WrongPayload);
     };
-    if seat_disabled(game, seat) {
-        if let Some(text) = game.take_host_lie() {
-            return Ok(push_result(game, seat, text));
-        }
-    }
     let shown = if seat_disabled(game, seat) {
-        let label = stream_label(game, "ravenkeeper_lie");
-        let mut rng = game.rng.substream(&label);
-        random_pool_character(&mut rng)
+        let queued = game.take_host_lie();
+        if *target == seat && game.seats[seat.0 as usize].is_drunk_outsider {
+            // Preserve the Townsfolk face even on a self-read with a queued lie.
+            Character::Ravenkeeper
+        } else if let Some(text) = queued {
+            return Ok(push_result(game, seat, text));
+        } else {
+            let label = stream_label(game, "ravenkeeper_lie");
+            let mut rng = game.rng.substream(&label);
+            random_pool_character(&mut rng)
+        }
     } else {
         // Spy/Recluse may misregister; exclude viewer's face from misreg tokens.
         let lab = format!("ravenkeeper_reg:{}:{}", game.night_cursor, target.0);
@@ -722,6 +771,41 @@ mod unit_tests {
         )
         .unwrap();
         g
+    }
+
+    #[test]
+    fn spy_reminders_are_real_only_in_the_healthy_result() {
+        use Character::*;
+        let mut g = five(Spy, Imp, Slayer, Virgin, Butler, 28);
+        let fake = |game: &Game| {
+            let mut rng = game.rng.substream("test_spy");
+            format_fake_grimoire(game, SeatId(0), &mut rng).unwrap()
+        };
+        let baseline = fake(&g);
+        g.red_herring = Some(SeatId(1));
+        g.seats[1].monk_protected_tonight = true;
+        g.seats[2].slayer_used = true;
+        g.seats[3].virgin_ability_used = true;
+        g.seats[4].butler_master = Some(SeatId(3));
+        g.seats[4].poisoned = true;
+        let real = format_true_grimoire(&g);
+        for marker in [
+            "red_herring=true",
+            "monk_protected_tonight=true",
+            "slayer_used=true",
+            "virgin_ability_used=true",
+            "butler_master=3",
+            "poisoned=true",
+        ] {
+            assert!(real.contains(marker), "{marker} missing from {real}");
+        }
+        g.seats[0].poisoned = true;
+        assert_eq!(baseline, fake(&g));
+        let result = resolve_spy(&mut g, SeatId(0)).unwrap();
+        let [(SeatId(0), PrivateMessage::NightResult { text })] = result.private.as_slice() else {
+            panic!("expected a Spy-only result");
+        };
+        assert!(text.lines().nth(1).unwrap().contains("Spy, poisoned=false"));
     }
 
     #[test]
