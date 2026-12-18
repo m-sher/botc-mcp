@@ -111,7 +111,10 @@ session** (Host, P0, P1, …).
 
 | Key | Action |
 | --- | --- |
-| `↑` / `↓` | Move between rows (count row / Host / P0 / P1 / …) |
+| `?` | Show shortcuts, backend paths and log locations. Esc returns to setup |
+| `↑` / `↓`, Tab / Shift+Tab, click or scroll | Select player count, host or a player |
+| `r` | Reroll roles using assignment history |
+| `s` | Balance player models from eligible completed games, keeping the host |
 | `←` / `→` or `m` / `M` | Change the focused row: player count 5–15, or that **session's model** |
 | `b` | Cycle the current session through Grok, Claude Code and OpenRouter |
 | `t` | Cycle reasoning for all OpenRouter seats |
@@ -124,14 +127,15 @@ Grok choices come from `grok models`. Claude Code uses a curated list. Each sess
 
 ### Monitor screen
 
-Three columns — **left: board** (agents + grimoire + noms) · **center: action feed** · **right: selected agent stream**. The top bar shows live progress: `phase · turn <who> · auto Ns / manual · running: <who>`.
+Press **1** for the board, **2** for actions or **3** for the selected agent's stream.
+Press **0** or **Esc** to return to the overview. Below 96 columns, actions and the
+stream stack beside the board. The top bar shows the phase, scheduled turn, automatic
+recovery setting and time since active agents last contacted the engine.
 
-**Board (left).** Per agent, fused status + host grimoire — not a separate grimoire pane:
-
-| Line | Content |
-| --- | --- |
-| Host | `●/○` running, model, phase, `pending_host` / night wake |
-| Seat | `●/○`, true role (Drunk shows face), model; second line: alive/DEAD, team, poison, monk, butler master, ghost/slayer/virgin flags; third line: **token usage** |
+**Board.** Green dots indicate active turns, yellow dots indicate waiting agents and
+hollow circles indicate stopped processes. The board shows true roles, the Drunk's
+believed character, life status and active reminders. Select a seat to see its model
+and usage in the footer between status messages. Zoom the board for all seat details.
 
 **Usage** shows cumulative and recent token counts. Grok and Claude Code can also report context usage. OpenRouter reports tokens per completion when supplied by the provider.
 
@@ -139,6 +143,7 @@ Team colours match setup (Townsfolk green, Outsider yellow, Minion/Demon red). B
 
 | Key / mouse | Action |
 | --- | --- |
+| `?` | Open keyboard help and diagnostics. Esc returns to the game |
 | `Tab` / `Shift+Tab` / **click board row** | Select agent stream (resets to live tail) |
 | `Space` | Nudge waiters and respawn stopped sessions within their reconnect budget |
 | `t` | Toggle automatic respawning of stopped sessions |
@@ -146,18 +151,19 @@ Team colours match setup (Townsfolk green, Outsider yellow, Minion/Demon red). B
 | `f` | Feed filter: **all actions ↔ game-only** |
 | `h` / **click stream** | Expand/collapse **thinking** for the selected agent (default: collapsed) |
 | **click feed row** | Expand/collapse that action: full args (tokens redacted) + result/error |
-| **wheel on feed** | Scroll the action feed history |
-| `PgUp`/`PgDn`/`↑`/`↓` / **wheel on stream** | Scroll selected agent log |
-| `Home` | Jump to live tail |
-| `q` | Kill agents, remove workdirs, stop socket, quit |
+| Mouse wheel | Scroll the panel under the pointer |
+| `PgUp` / `PgDn` / `↑` / `↓` | Scroll the enlarged panel, or the stream in overview |
+| `Home` / `End` | Return to the selected seat and latest activity |
+| `q` | Quit. During play, confirm with `y` or cancel with Esc |
 
-**Action feed (center).** Always the action feed — no grimoire toggle. Every agent tool RPC, newest last, colour-coded by caller. **Game actions** highlighted (`▶` + cyan summary); info reads dimmed; errors red. **`f`** filters to game-only. **`say` / `st_announce`** show the full quote. **Click** a row to expand args/result.
+**Action feed.** Calls appear in chronological order with game actions highlighted
+and errors in red. Press `f` to hide information reads. Click a row to expand its
+arguments and result. Speech and announcements appear in full.
 
-**Stream pane.** OpenRouter shows a request notice, then streams the model’s JSON action and any reasoning the provider sends. Providers that return a single response show the whole action at once. The action feed shows which calls reached the engine.
-Model thinking is **collapsed by default** (a one-line `· thinking… N line(s) …` stand-in) so
-you see game-facing output first; **`h`** or **left-click the stream** expands that agent's
-full thinking; again collapses. Expansion is **per agent**; the title shows `·think▾`/`·think▸`.
-**Mouse wheel over the stream** scrolls history (same as PgUp/PgDn); wheel elsewhere is ignored.
+**Stream.** OpenRouter shows a request notice, then displays the model’s JSON action
+and any reasoning the provider supplies. Providers that return a single response show
+the whole action at once. Thinking starts collapsed into a line count. Press `h` or
+click the stream to toggle it independently for each agent.
 
 ## Turn order (scheduling)
 
@@ -224,8 +230,7 @@ For older records, the reader matches the starting seat by `run_id` and seat num
 ## Debug log
 
 The TUI writes a **verbose, timestamped** trace to a file (the full-screen UI can't use
-stdout). Default `/tmp/botc-tui-debug.log` (override with `BOTC_TUI_LOG`); the path is shown
-in the status line at launch, and it survives quit (it is **not** under the deleted work root).
+stdout). Default `/tmp/botc-tui-debug.log` (override with `BOTC_TUI_LOG`). Press `?` to see the path. The log survives quit.
 
 Each line is `[HH:MM:SS.mmm +elapsedms] …`. It records the state machine end to end:
 
