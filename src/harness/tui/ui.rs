@@ -320,12 +320,15 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
                 ] {
                     button(f, app, &mut footer, label, Action::Key(code), false);
                 }
-                text(f, status, " [ ] Day   ← → Players   ↑ ↓ Seats", MUTED);
+                text(f, status, " d Dawn  [ ] Day  , . Changes  ← →", MUTED);
                 return;
             }
             View::Guesses => {
-                button(f, app, &mut footer, "[ Earlier", key('['), false);
-                button(f, app, &mut footer, "] Later", key(']'), false);
+                button(f, app, &mut footer, "d Dawn", key('d'), false);
+                button(f, app, &mut footer, ", Back", key(','), false);
+                button(f, app, &mut footer, ". Next", key('.'), false);
+                button(f, app, &mut footer, "[", key('['), false);
+                button(f, app, &mut footer, "]", key(']'), false);
                 button(
                     f,
                     app,
@@ -345,7 +348,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
                 text(
                     f,
                     status,
-                    " ← → Players    ↑ ↓ Seats    [ ] Day    ✓ Correct at dawn",
+                    " ← → Players   ↑ ↓ Seats   [ ] Dawn   , . Changes   ✓ Correct",
                     MUTED,
                 );
                 return;
@@ -456,7 +459,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "0 or Esc         Table conversation and votes",
             "1 / 2 / 3        Board / calls / agent stream",
             "4                Split with live guesses · ← → players · [ ] seats",
-            "5                Private guesses · ← → players · [ ] day",
+            "5                Live guesses · d dawn · [ ] day · , . changes",
             "w                Follow the active agent",
             "Tab / Shift+Tab  Next / previous agent",
             "↑ ↓ / PgUp PgDn  Scroll current view or stream in Split",
@@ -632,7 +635,9 @@ mod tests {
         app.wake.set_game_id(id.0);
         app.focus = Focus::Monitor;
         press(&mut app, key('5'));
-        assert!(screen(&mut app, 80, 20).join("\n").contains("first dawn"));
+        assert!(screen(&mut app, 80, 20)
+            .join("\n")
+            .contains("first private guesses"));
         let actor = WakeActor::Player(SeatId(0));
         app.wake.await_turn(&app.store, actor, "P0", Duration::ZERO);
         {
@@ -676,6 +681,28 @@ mod tests {
         assert!(wake["prompt"].as_str().unwrap().contains("P0=Mayor"));
         let today = screen(&mut app, 100, 26).join("\n");
         assert!(today.contains("Day 2   0/5") && today.contains("P0    Imp"));
+        {
+            let store = app.store.lock().unwrap();
+            let game = store.get(id).unwrap();
+            app.wake
+                .update_guesses(
+                    game,
+                    actor,
+                    None,
+                    &serde_json::json!({"updates":[{"seat":0,"role":"Imp","confidence":"high"}]}),
+                )
+                .unwrap();
+        }
+        let updated = screen(&mut app, 100, 26).join("\n");
+        assert!(updated.contains("H✓ Imp"));
+        press(&mut app, key(','));
+        let change = screen(&mut app, 100, 26).join("\n");
+        assert!(change.contains("P0 revised P0") && change.contains("H✓ Imp"));
+        press(&mut app, key(','));
+        assert!(screen(&mut app, 100, 26).join("\n").contains("M✓ Mayor"));
+        press(&mut app, key('d'));
+        assert!(!screen(&mut app, 100, 26).join("\n").contains("H✓ Imp"));
+        let wake = app.wake.await_turn(&app.store, actor, "P0", Duration::ZERO);
         press(&mut app, key('['));
         let earlier = screen(&mut app, 100, 26).join("\n");
         assert!(earlier.contains("Day 1   1/5") && earlier.contains("P0    Mayor"));

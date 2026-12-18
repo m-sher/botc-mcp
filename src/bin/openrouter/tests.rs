@@ -54,7 +54,7 @@ fn awake_actions_use_only_allowed_tools_and_retain_private_context() {
             }
             "get_character_rules" => Ok(json!({"text":"Empath role sheet"})),
             "get_public_log" => Ok(json!({"events":["earlier public claim"]})),
-            "night_action" | "say" => Ok(json!({"ok":true})),
+            "night_action" | "say" | "update_role_guesses" => Ok(json!({"ok":true})),
             _ => panic!("unexpected tool {name}"),
         }
     };
@@ -75,7 +75,7 @@ fn awake_actions_use_only_allowed_tools_and_retain_private_context() {
             2 => {
                 assert!(user.contains("Tool unavailable"));
                 completion(
-                    r#"{"tool":"night_action","arguments":{"payload":{"ack":true},"token":"bogus","game_id":99},"notes":"hold role claim"}"#,
+                    r#"{"tool":"night_action","arguments":{"payload":{"ack":true},"token":"bogus","game_id":99},"guess_updates":[{"seat":2,"role":"Monk","confidence":"low"}],"notes":"hold role claim"}"#,
                 )
             }
             3 => {
@@ -91,6 +91,12 @@ fn awake_actions_use_only_allowed_tools_and_retain_private_context() {
     game_loop(false, "", &mut call, &mut complete, &mut output).unwrap();
     assert_eq!(count, 4);
     let calls = calls.into_inner();
+    assert!(calls.windows(2).any(|pair| pair[0]
+        == (
+            "update_role_guesses".into(),
+            json!({"updates":[{"seat":2,"role":"Monk","confidence":"low"}]})
+        )
+        && pair[1].0 == "night_action"));
     assert!(calls.contains(&("night_action".into(), json!({"payload":{"ack":true}}))));
     assert_eq!(
         calls

@@ -132,12 +132,16 @@ impl ActionLog {
             });
         g.seq += 1;
         let seq = g.seq;
-        let args = if tool == "submit_role_guesses" {
+        let args = if matches!(tool, "submit_role_guesses" | "update_role_guesses") {
             &Value::Null
         } else {
             args
         };
-        let result = if tool == "await_turn" { None } else { result };
+        let result = if matches!(tool, "await_turn" | "update_role_guesses") {
+            None
+        } else {
+            result
+        };
         let args_display = args_for_display(args);
         crate::dlog!(
             "RPC #{seq} {} {tool} args={} -> {}",
@@ -294,13 +298,21 @@ mod tests {
         );
         log.record_rpc(
             None,
+            "update_role_guesses",
+            &serde_json::json!({"updates":[{"seat":1,"role":"Mayor","confidence":"high"}]}),
+            true,
+            None,
+            Some("Mayor".into()),
+        );
+        log.record_rpc(
+            None,
             "await_turn",
             &Value::Null,
             true,
             None,
             Some("P0=Mayor".into()),
         );
-        assert!(!format!("{:?}", log.recent(2)).contains("Mayor"));
+        assert!(!format!("{:?}", log.recent(3)).contains("Mayor"));
     }
 
     #[test]

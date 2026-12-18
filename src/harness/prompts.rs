@@ -30,7 +30,7 @@ it, actually call it. Never write the call out as prose/JSON in your reply; that
 Your token is **already bound** in the MCP proxy — do not invent tokens. Always pass game_id={game_id}.
 Typical tools (search for these):
 - get_public_state / get_public_log — shared table
-- submit_role_guesses on your private morning turn, before public discussion
+- submit_role_guesses at dawn and update_role_guesses for optional private revisions during your turns
 - get_private_state — your secret role and private inbox (Drunk: you only see a Townsfolk face)
 - get_character_rules / list_characters / list_rules_topics / get_rules_topic — public rules
 - say — public chat, **day only** (at night players are asleep and silent; say is rejected at night)
@@ -311,7 +311,7 @@ pub fn player_task_tick(
     let (why, actions) = match task {
         PlayerTask::Morning { day, count } => (
             format!("Day {day} dawn. Before discussion, review the living and dead roster and overnight events below. Check get_private_state for your own identity and latest information. Even if dead, privately estimate every player's current character."),
-            format!("Call submit_role_guesses with day={day} and roles, an array of exactly {count} Trouble Brewing character names in order from P0 to P{}. Include yourself and dead seats. Give your honest best guesses even if uncertain. Only you receive your guesses back. No public speech or explanations. Characters: {}.", count-1, crate::tools::list_character_pool().iter().map(|c| c.name).collect::<Vec<_>>().join(", ")),
+            format!("Call submit_role_guesses with day={day} and roles, an array of exactly {count} Trouble Brewing character names in order from P0 to P{}. Include yourself and dead seats. Add confidence, an array of low, medium or high in the same order. Give honest estimates even if uncertain. Other agents never receive them. No public speech or explanations. Characters: {}.", count-1, crate::tools::list_character_pool().iter().map(|c| c.name).collect::<Vec<_>>().join(", ")),
         ),
         PlayerTask::NightWake { prompt } => (
             format!(
@@ -320,7 +320,7 @@ pub fn player_task_tick(
             ),
             "- `night_action` with your choice, e.g. `{\"game_id\": {gid}, \"payload\": {\"target\": <seat number>}}` \
              (two-target abilities: `{\"a\": <seat>, \"b\": <seat>}`; follow the wake prompt above). \
-             This is the ONLY action available to you right now — submit it and you're done."
+             Submit night_action to finish this turn."
                 .to_string(),
         ),
         PlayerTask::Discuss {
@@ -438,6 +438,13 @@ The snapshot below usually has everything you need already.
 
 ## Actions you may take this turn
 {actions}
+
+## Private guesses
+Reconsider after claims, contradictions, deaths, votes or new private information.
+If your beliefs changed, you may call update_role_guesses BEFORE acting with
+`{{"updates":[{{"seat":2,"role":"Monk","confidence":"low"}}]}}`. Include only changed seats.
+Use low, medium or high. This private note never ends or extends your turn.
+Prioritize the required action. Skip the update if unchanged or time is short.
 
 ## What ends your turn
 Take your action(s) above, then call **`await_turn` again** — do not free-text conclude and sit idle.

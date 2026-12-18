@@ -149,8 +149,8 @@ time since the active agent's last tool call and elapsed game time.
 | **1 Board** | Review true roles, the Drunk's face, reminders, ghost votes, token usage and nominations. |
 | **2 Calls** | Inspect engine calls. Click a row for arguments and results. Press `f` to filter out routine reads. |
 | **3 Agent** | Select a seat to read its stream and see token and reconnect counts. Press `h` to toggle thinking and `w` to follow the active agent. |
-| **4 Split** | See the board, calls and selected stream above the latest morning guesses. Use **← →** for players and **[ ]** or the mouse wheel over the guesses for seats. Click the guesses to expand them. |
-| **5 Guesses** | Compare each player’s private guesses against the actual roles at dawn. |
+| **4 Split** | See the board, calls and selected stream above the current private guesses. Use **← →** for players and **[ ]** or the mouse wheel over the guesses for seats. Click the guesses to expand them. |
+| **5 Guesses** | Compare live beliefs, individual changes and saved dawn guesses. |
 
 **The Table is an operator view.** Its Town square uses the public event log.
 The adjacent Grimoire shows hidden information. Click a Grimoire seat to open its
@@ -298,20 +298,42 @@ On normal shutdown the harness stops the agent processes and removes the work ro
 At each dawn the harness shows all players the public roster and overnight events.
 Before anyone speaks, every player, including dead players, gets a
 `morning_guesses` wake. Players submit `submit_role_guesses` with the day number and
-one current character guess per seat, including their own, in order from P0.
-The harness checks names against the script and gives no feedback on accuracy.
+one character guess per seat, including their own, in order from P0. The
+`confidence` array follows the same seat order. Levels are low, medium and
+high. If a client omits the array, the harness uses medium for every seat.
+Discussion starts when everyone submits or the shared 120 seconds expire.
 
-The round runs in parallel. Discussion starts when everyone submits or after
-120 seconds. Each player receives their own latest submission in later wake
-prompts, even after a reconnect. The operator can review all mornings in
-**5 Guesses** until the TUI closes. Each column belongs to the player who
-submitted the guesses. Each row identifies the seat they guessed. A check
-marks an exact match against the true character at that dawn. Use **← →**
-for more columns, **↑ ↓** for seats, **[ ]** for earlier or later mornings,
-and **End** to follow the latest morning.
-Guesses stay out of public chat, the Storyteller's prompts, the Calls panel
-and the results log. As with other private information, agents may mention
-their suspicions in later speech or reasoning.
+During any scheduled player turn, a player can call `update_role_guesses`
+before acting. Send only the seats whose role or confidence changed. For example,
+this revises the estimate for P2 while leaving every other seat untouched.
+
+```json
+{"updates":[{"seat":2,"role":"Monk","confidence":"high"}]}
+```
+
+The update neither completes the turn nor resets its timer. OpenRouter can
+include the same array as a top-level `guess_updates` field alongside a game
+action to avoid another model response. Revisions never substitute for a
+full morning submission.
+
+Each player receives only their own current guesses on later wakes, including
+retries and reconnects. Players get no feedback about accuracy. The harness
+keeps these records in memory until the TUI closes. They stay out of public
+chat, the Storyteller's prompts, Calls payloads and the results log. As with
+other private information, agent streams and reasoning may contain guesses.
+
+**4 Split** follows live beliefs. In **5 Guesses**, each column represents
+the player making guesses and each row the seat being guessed. L, M and H
+indicate confidence. A check marks a match with the true character at the
+time shown. Scores count correct guesses out of the seats guessed.
+
+| Key | Operator view |
+| --- | --- |
+| `d` | Latest dawn submissions, preserved independently of later changes |
+| `[` / `]` | Earlier or later mornings |
+| `,` / `.` | Step through individual submissions and revisions in order |
+| End | Return to live beliefs |
+| ← / → and ↑ / ↓ | Scroll player columns and target seats |
 
 ## Continuous sessions (`await_turn`)
 

@@ -165,6 +165,7 @@ const TOOL_NAMES: &[&str] = &[
     "host_decide",
     "host_queue_lie",
     "submit_role_guesses",
+    "update_role_guesses",
     "await_turn",
 ];
 
@@ -224,12 +225,33 @@ fn tool_schema(name: &str) -> Value {
             "properties": { "game_id": game_id, "token": token },
             "required": ["game_id"],
         }),
+        "update_role_guesses" => json!({
+            "type":"object",
+            "properties":{
+                "game_id":game_id, "token":token,
+                "updates":{
+                    "type":"array","minItems":1,
+                    "description":"One entry per changed seat, including the current role guess when only confidence changes.",
+                    "items":{"type":"object","properties":{
+                        "seat":{"type":"integer","minimum":0},
+                        "role":{"type":"string"},
+                        "confidence":{"type":"string","enum":["low","medium","high"]}
+                    },"required":["seat","role","confidence"]}
+                }
+            },
+            "required":["game_id","updates"]
+        }),
         "submit_role_guesses" => json!({
             "type": "object",
             "properties": {
                 "game_id": game_id,
                 "token": token,
                 "day": { "type": "integer", "description": "Day number in your morning wake." },
+                "confidence": {
+                    "type":"array",
+                    "description":"One confidence level per seat in the same order as roles. Defaults to medium.",
+                    "items":{"type":"string","enum":["low","medium","high"]}
+                },
                 "roles": {
                     "type": "array",
                     "description": "One guessed character name per seat, starting at P0 and including dead players.",
@@ -391,6 +413,7 @@ fn tool_description(name: &str) -> &'static str {
         "skip_night_action" => "Host: default pending wake OR pending host decision (random/default fallback)",
         "host_decide" => "Host: resolve ST decision (mayor_redirect, starpass_pick, night_info)",
         "host_queue_lie" => "Host: enqueue free-text false info for next disabled info result",
+        "update_role_guesses" => "Optionally revise private hypotheses during your current turn before acting. This does not complete or extend the turn.",
         "submit_role_guesses" => "Privately submit one character per seat in order from P0 during your morning wake.",
         "await_turn" => "Long-poll until it is your turn; returns wake prompt, soft idle (re-call), or game_over. On tool timeout, call again — wakes are durable.",
         _ => "botc-mcp tool",
@@ -477,7 +500,9 @@ fn invoke_tool(store: &mut GameStore, name: &str, args: Value) -> Result<Value, 
         "skip_night_action" => tool_skip_night_action(store, args),
         "host_decide" => tool_host_decide(store, args),
         "host_queue_lie" => tool_host_queue_lie(store, args),
-        "submit_role_guesses" => Err(invalid_params("Morning guesses require a harness wake.")),
+        "submit_role_guesses" | "update_role_guesses" => {
+            Err(invalid_params("Role guesses require a harness wake."))
+        }
         // Harness socket intercepts await_turn for real long-poll; stdio MCP has no
         // wake coordinator, so return a soft error the model can understand.
         "await_turn" => Ok(json!({

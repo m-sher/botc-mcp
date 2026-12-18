@@ -23,7 +23,7 @@ pub const DENY_ALL: &[&str] = &["create_game"];
 
 /// Whether `name` is available to a host (`is_host`) or player proxy.
 pub fn tool_allowed(name: &str, is_host: bool) -> bool {
-    if is_host && name == "submit_role_guesses" {
+    if is_host && matches!(name, "submit_role_guesses" | "update_role_guesses") {
         return false;
     }
     if DENY_ALL.contains(&name) {
@@ -46,6 +46,8 @@ mod tests {
         assert!(!tool_allowed("create_game", false));
         assert!(tool_allowed("say", false));
         assert!(tool_allowed("get_private_state", false));
+        assert!(tool_allowed("update_role_guesses", false));
+        assert!(!tool_allowed("update_role_guesses", true));
         assert!(tool_allowed("nominate", false));
     }
 

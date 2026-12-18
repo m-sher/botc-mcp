@@ -4,6 +4,7 @@ use ui::{row, text, ACCENT, BASE, CARD, GOLD, MUTED};
 #[derive(Clone, Default)]
 pub(super) struct Viewport {
     index: Option<usize>,
+    revision: Option<usize>,
     player: usize,
     seat: usize,
 }
@@ -11,18 +12,32 @@ pub(super) struct Viewport {
 impl Viewport {
     pub(super) fn navigate(&mut self, code: KeyCode, wake: &WakeCoordinator) -> bool {
         match code {
-            KeyCode::Char(ch @ ('[' | ']')) => {
-                if let Some((_, latest)) = wake.operator_guesses(self.index) {
-                    let i = self.index.unwrap_or(latest);
-                    let next = if ch == '[' {
-                        i.saturating_sub(1)
-                    } else {
-                        i + 1
+            KeyCode::Char(ch @ ('[' | ']' | 'd')) => {
+                let (days, _) = wake.guess_counts();
+                if let Some(last) = days.checked_sub(1) {
+                    let current = self.index.unwrap_or(last);
+                    self.index = match ch {
+                        'd' => Some(last),
+                        '[' => Some(current.saturating_sub(1)),
+                        _ => (current < last).then_some(current + 1),
                     };
-                    self.index = (next < latest).then_some(next);
+                    self.revision = None;
                 }
             }
-            KeyCode::End => self.index = None,
+            KeyCode::Char(ch @ (',' | '.')) => {
+                let (_, count) = wake.guess_counts();
+                let i = self.revision.unwrap_or(count);
+                self.revision = if ch == ',' {
+                    i.checked_sub(1).or(self.revision)
+                } else {
+                    (i + 1 < count).then_some(i + 1)
+                };
+                self.index = None;
+            }
+            KeyCode::End => {
+                self.index = None;
+                self.revision = None;
+            }
             KeyCode::Right | KeyCode::Tab => self.player += 1,
             KeyCode::Left | KeyCode::BackTab => self.player = self.player.saturating_sub(1),
             KeyCode::Up => self.seat = self.seat.saturating_sub(1),
@@ -60,9 +75,9 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &mut App) -> Rect {
     } else {
         &mut app.guesses
     };
-    let snapshot = app.wake.operator_guesses(view.index);
+    let snapshot = app.wake.operator_guesses(view.index, view.revision);
     let (remaining, area) = if split {
-        let height = snapshot.as_ref().map_or(1, |(round, _)| {
+        let height = snapshot.as_ref().map_or(1, |round| {
             (round.actual.len() as u16 + 3).min((area.height.saturating_mul(2) / 5).max(3))
         });
         let [top, bottom] =
@@ -72,16 +87,32 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &mut App) -> Rect {
     } else {
         (Rect::default(), area)
     };
-    let Some((round, latest)) = snapshot else {
-        text(f, row(area, 0), " Guesses appear at first dawn.", MUTED);
+    let Some(mut round) = snapshot else {
+        text(
+            f,
+            row(area, 0),
+            " Waiting for the first private guesses.",
+            MUTED,
+        );
         return remaining;
     };
+    let live = view.index.is_none() && view.revision.is_none();
+    let mut night = None;
+    if live {
+        if let Some(id) = app.game_id {
+            let store = app.store.lock().unwrap();
+            if let Some(game) = store.get(GameId(id)) {
+                if let Phase::Night { night: number, .. } = game.phase {
+                    night = Some(number);
+                }
+                for (role, seat) in round.actual.iter_mut().zip(&game.seats) {
+                    *role = seat.true_character.map_or("?", |c| c.display_name());
+                }
+            }
+        }
+    }
     let n = round.actual.len();
-    let cell = if split {
-        ((area.width as usize - 4) / (n + 1)).clamp(9, 16)
-    } else {
-        16
-    };
+    let cell = ((area.width as usize - 4) / (n + 1)).clamp(if split { 10 } else { 16 }, 17);
     let width = cell - 2;
     let cols = ((area.width as usize - 4) / cell).saturating_sub(1).min(n);
     let start = if split && area.height < n as u16 + 3 {
@@ -92,20 +123,25 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &mut App) -> Rect {
     let rows = area.height.saturating_sub(start) as usize;
     view.player = view.player.min(n.saturating_sub(cols));
     view.seat = view.seat.min(n.saturating_sub(rows));
-    let open = view.index.unwrap_or(latest) == latest && Instant::now() < round.deadline;
-    let heading = if split {
+    let open = Instant::now() < round.deadline
+        && view
+            .index
+            .is_none_or(|i| i + 1 == app.wake.guess_counts().0);
+    let heading = if let Some(i) = view.revision {
+        format!(" Change {} · {}", i + 1, round.label)
+    } else if round.day == 0 {
+        " Night 1 · Live guesses".into()
+    } else if let Some(number) = night {
+        format!(" Night {number} · Live guesses   L/M/H confidence")
+    } else if split {
         format!(
-            " Guesses · Day {} · {}/{} submitted    ← → Players   [ ] Seats   5 Expand",
-            round.day,
-            round.guesses.len(),
-            n
+            " Guesses · Day {} · {}/{} submitted   L/M/H confidence   5 Expand",
+            round.day, round.submitted, n
         )
     } else {
         format!(
-            " Day {}   {}/{} submitted   Guesses",
-            round.day,
-            round.guesses.len(),
-            n
+            " Day {}   {}/{} submitted   {} guesses   L/M/H confidence",
+            round.day, round.submitted, n, round.label
         )
     };
     f.render_widget(
@@ -131,9 +167,12 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &mut App) -> Rect {
             let hits = roles
                 .iter()
                 .zip(&round.actual)
-                .filter(|(guess, actual)| guess == actual)
+                .filter(|(guess, actual)| guess.is_some_and(|g| g.role == **actual))
                 .count();
-            format!("{hits}/{n}")
+            let total = roles.iter().flatten().count();
+            format!("{hits}/{total}")
+        } else if view.revision.is_some() || round.day == 0 {
+            "No data".into()
         } else if open {
             "Pending".into()
         } else {
@@ -162,18 +201,34 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &mut App) -> Rect {
             Style::default().fg(GOLD),
         )];
         for p in players.clone() {
-            let guess = round.guesses.get(&SeatId(p as u8)).and_then(|r| r.get(i));
-            cells.push(match guess {
-                Some(role) if role == actual => Span::styled(
-                    format!("✓ {:<width$}", role_label(role, width)),
-                    Style::default().fg(ACCENT).bold(),
-                ),
-                Some(role) => Span::styled(
-                    format!("  {:<width$}", role_label(role, width)),
-                    Style::default().fg(Color::White),
-                ),
-                None => Span::styled(format!("  {:<width$}", "·"), Style::default().fg(MUTED)),
-            });
+            let guess = round
+                .guesses
+                .get(&SeatId(p as u8))
+                .and_then(|r| r.get(i))
+                .copied()
+                .flatten();
+            if let Some(g) = guess {
+                let confidence = g.confidence[..1].to_ascii_uppercase();
+                let correct = g.role == *actual;
+                let mark = if correct { "✓" } else { " " };
+                let style = if correct {
+                    Style::default().fg(ACCENT).bold()
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                let label = role_label(g.role, width);
+                let value = if label.len() == width {
+                    format!("{confidence}{mark}{label}")
+                } else {
+                    format!("{confidence}{mark} {label:<pad$}", pad = width - 1)
+                };
+                cells.push(Span::styled(value, style));
+            } else {
+                cells.push(Span::styled(
+                    format!("  {:<width$}", "·"),
+                    Style::default().fg(MUTED),
+                ));
+            }
         }
         let bg = if i % 2 == 0 { CARD } else { BASE };
         f.render_widget(

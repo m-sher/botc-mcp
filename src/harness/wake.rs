@@ -69,7 +69,7 @@ struct WakeEnvelope {
     /// Exact engine wait for which this target was scheduled.
     wait_sig: Option<String>,
     target: SchedTarget,
-    /// Full wake text.
+    /// Private guesses are added at delivery so retries see the latest revisions.
     prompt_text: String,
     kind: String,
     /// How many times this envelope has been returned to a waiting client.
@@ -555,7 +555,7 @@ fn try_deliver(
             );
             guard.outstanding.insert(actor, env.clone());
             let (summary, _) = public_summary(game);
-            return Deliver::Wake(wake_json(&env, &summary));
+            return Deliver::Wake(wake_json(&env, &summary, guard.morning.as_ref(), actor));
         }
 
         if let Some(target) = plan
@@ -567,11 +567,7 @@ fn try_deliver(
             let next = guard.next_seq.entry(actor).or_insert(1);
             let seq = *next;
             *next = next.saturating_add(1);
-            let mut prompt_text =
-                render_prompt(display_name, game.id.0, &target, &summary, &host_hint);
-            if let Some(morning) = &guard.morning {
-                morning.recall(actor, &mut prompt_text);
-            }
+            let prompt_text = render_prompt(display_name, game.id.0, &target, &summary, &host_hint);
             let kind = kind_of(&target);
             let env = WakeEnvelope {
                 seq,
@@ -588,7 +584,7 @@ fn try_deliver(
                 env.kind,
                 env.wake_id
             );
-            let out = wake_json(&env, &summary);
+            let out = wake_json(&env, &summary, guard.morning.as_ref(), actor);
             guard.outstanding.insert(actor, env);
             return Deliver::Wake(out);
         }
@@ -749,14 +745,23 @@ fn render_prompt(
     }
 }
 
-fn wake_json(env: &WakeEnvelope, public_summary: &str) -> Value {
+fn wake_json(
+    env: &WakeEnvelope,
+    public_summary: &str,
+    morning: Option<&morning::Morning>,
+    actor: WakeActor,
+) -> Value {
+    let mut prompt = env.prompt_text.clone();
+    if let Some(m) = morning {
+        m.recall(actor, &mut prompt);
+    }
     json!({
         "status": "wake",
         "wake_id": env.wake_id,
         "seq": env.seq,
         "next_since_seq": env.seq,
         "kind": env.kind,
-        "prompt": env.prompt_text,
+        "prompt": prompt,
         "public_summary": public_summary,
         "retry": false,
         "hint": "Take the legal action(s) described in prompt, then call await_turn again. If you see the same wake_id twice, finish the action (redelivery after timeout is normal).",
@@ -1047,6 +1052,87 @@ mod tests {
         assert!(!poll(&store, &coord, player(0))
             .to_string()
             .contains("P0=Mayor"));
+    }
+
+    #[test]
+    fn private_revisions_are_atomic_and_never_consume_the_turn() {
+        let (store, gid, _) = day_store(crate::game::DayStage::Discussion);
+        let coord = WakeCoordinator::with_morning_guesses();
+        coord.set_game_id(gid);
+        let player = WakeActor::Player(SeatId(0));
+        let baseline = json!({"day":1,"roles":["Mayor","Monk","Baron","Imp","Chef"],"confidence":["high","low","medium","low","low"]});
+        for i in 0..5 {
+            let actor = WakeActor::Player(SeatId(i));
+            poll(&store, &coord, actor);
+            let st = store.lock().unwrap();
+            let game = st.get(GameId(gid)).unwrap();
+            let mut invalid = baseline.clone();
+            invalid["confidence"][2] = json!("unknown");
+            assert!(coord.submit_guesses(game, actor, None, &invalid).is_err());
+            coord.submit_guesses(game, actor, None, &baseline).unwrap();
+        }
+        let wake = poll(&store, &coord, player);
+        let id = wake["wake_id"].as_str();
+        let update = |actor, expected: Option<&str>, changes: Value| {
+            let st = store.lock().unwrap();
+            coord.update_guesses(
+                st.get(GameId(gid)).unwrap(),
+                actor,
+                expected,
+                &json!({"updates":changes}),
+            )
+        };
+        let change = json!({"seat":1,"role":"Spy","confidence":"high"});
+        let batch = json!([change,{"seat":3,"role":"Imp","confidence":"medium"}]);
+        for invalid in [
+            json!([]),
+            json!([change, change]),
+            json!([change,{"seat":8,"role":"Spy","confidence":"low"}]),
+            json!([change,{"seat":2,"role":"fake","confidence":"low"}]),
+            json!([change,{"seat":2,"role":"Monk","confidence":"maybe"}]),
+        ] {
+            assert!(update(player, id, invalid).is_err());
+        }
+        assert!(update(WakeActor::Host, None, batch.clone()).is_err());
+        assert!(update(WakeActor::Player(SeatId(1)), None, batch.clone()).is_err());
+        assert!(update(player, Some("old"), batch.clone()).is_err());
+        assert_eq!(poll(&store, &coord, player), wake);
+        let timer = coord.inner.lock().unwrap().last_stall_bump;
+        assert_eq!(
+            update(player, id, batch.clone()).unwrap()["changed"],
+            json!(["P1", "P3"])
+        );
+        assert_eq!(
+            update(player, id, batch.clone()).unwrap()["changed"],
+            json!([])
+        );
+        assert_eq!(coord.guess_counts(), (1, 6));
+        assert_eq!(coord.inner.lock().unwrap().last_stall_bump, timer);
+        let retry = poll(&store, &coord, player);
+        assert_eq!(wake["wake_id"], retry["wake_id"]);
+        let prompt = retry["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains("P0=Mayor (high)")
+                && prompt.contains("P1=Spy (high)")
+                && prompt.contains("P3=Imp (medium)")
+        );
+        assert_eq!(retry["public_summary"], wake["public_summary"]);
+        let old = coord.operator_guesses(Some(0), None).unwrap();
+        assert_eq!(old.guesses[&SeatId(0)][1].unwrap().role, "Monk");
+        assert_eq!(old.guesses[&SeatId(0)][3].unwrap().confidence, "low");
+        coord.note_tool_success(&store, player, "say");
+        assert!(update(player, id, batch).is_err());
+        let next = poll(&store, &coord, WakeActor::Player(SeatId(1)));
+        assert!(next["prompt"].as_str().unwrap().contains("P1=Monk (low)"));
+        assert!(!next.to_string().contains("P1=Spy"));
+        store.lock().unwrap().get_mut(GameId(gid)).unwrap().phase = Phase::Day {
+            day: 2,
+            stage: crate::game::DayStage::Discussion,
+        };
+        let dawn = poll(&store, &coord, player);
+        assert!(dawn["prompt"].as_str().unwrap().contains("P1=Spy (high)"));
+        coord.set_game_id(gid);
+        assert_eq!(coord.guess_counts(), (0, 0));
     }
 
     #[test]

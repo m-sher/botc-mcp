@@ -168,6 +168,8 @@ fn system_prompt(is_host: bool, kickoff: &str, tools: &[Value]) -> String {
     } else {
         "You are a player. Use your current private state and role sheet to play for your team. \
          Public claims may be lies, including claims about night wakes. You may bluff or selectively reveal information to help your team. \
+         To revise beliefs without a separate call, include optional top-level guess_updates alongside tool and arguments. \
+         Use the updates array from update_role_guesses. Never put it in public speech. \
          Speak only via say on permitted turns. Never invent facts about other players' private state."
     };
     format!(
@@ -390,6 +392,22 @@ fn game_loop(
             let mut arguments = action["arguments"].clone();
             for field in BOUND_FIELDS {
                 arguments.as_object_mut().unwrap().remove(*field);
+            }
+            let nested_updates = arguments.as_object_mut().unwrap().remove("guess_updates");
+            if !is_host && kind != "morning_guesses" && completes_wake(kind, name) {
+                if let Some(updates) = action.get("guess_updates").or(nested_updates.as_ref()) {
+                    let outcome = call("update_role_guesses", json!({"updates":updates}));
+                    if matches!(&outcome,Err(e) if e == STALE_WAKE) {
+                        expired = true;
+                        break;
+                    }
+                    if outcome.is_err() {
+                        emit(
+                            output,
+                            json!({"type":"status","text":"Private revision rejected. Continuing with game action."}),
+                        )?;
+                    }
+                }
             }
             let result = if tools.iter().any(|tool| tool["name"] == name) {
                 call(name, arguments.clone())

@@ -326,14 +326,17 @@ fn invoke_game_tool(
         .zip(token)
         .and_then(|(game, token)| game.tokens.resolve(&crate::auth::Token::from_shared(token)))
         .map(WakeActor::from_auth);
-    if name == "submit_role_guesses" {
+    if matches!(name, "submit_role_guesses" | "update_role_guesses") {
         let (game, actor) = game_id
             .and_then(|id| st.get(id))
             .zip(actor)
             .ok_or("Invalid player credentials")?;
-        return wake
-            .submit_guesses(game, actor, expected_wake, args)
-            .map(harness_response);
+        return if name == "update_role_guesses" {
+            wake.update_guesses(game, actor, expected_wake, args)
+        } else {
+            wake.submit_guesses(game, actor, expected_wake, args)
+        }
+        .map(harness_response);
     }
     let check = TurnCheck {
         expected: expected_wake,

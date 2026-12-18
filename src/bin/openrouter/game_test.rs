@@ -69,6 +69,7 @@ fn scripted_openrouter_table_plays_through_the_socket_to_a_win() {
             let mut turns = 0;
             let mut nominated = false;
             let mut opened = false;
+            let mut revised = false;
             let mut complete = |wake_id: &str, messages: &[Value], out: &mut dyn Write| {
                 assert!(probe.wake_current(token.as_str(), id.0, wake_id).unwrap());
                 assert!(!probe.wake_current("invalid", id.0, wake_id).unwrap());
@@ -80,6 +81,9 @@ fn scripted_openrouter_table_plays_through_the_socket_to_a_win() {
                 if !host {
                     assert!(!context.contains("secret_salt"));
                     assert!(!context.contains("get_host_state"));
+                }
+                if i != 0 {
+                    assert!(!context.contains("P3=Recluse (high)"));
                 }
                 let (tool, args) = match kind.borrow().as_str() {
                     "night_action" => {
@@ -103,11 +107,16 @@ fn scripted_openrouter_table_plays_through_the_socket_to_a_win() {
                         writeln!(out, "PRIVATE_SUBMISSION").unwrap();
                         ("submit_role_guesses", json!({"day":1,"roles":["Mayor","Imp","Monk","Soldier","Virgin"]}))
                     },
-                    "discuss" => ("say", json!({"text":"Pass."})),
+                    "discuss" if i == 0 && !revised => {
+                        revised = true;
+                        ("update_role_guesses",json!({"updates":[{"seat":3,"role":"Recluse","confidence":"high"}]}))
+                    }
                     "nominate" if i == 0 && !nominated => {
+                        assert!(context.contains("P3=Recluse (high)"));
                         nominated = true;
                         ("nominate", json!({"target":1}))
                     }
+                    "discuss" => ("say", json!({"text":"Pass."})),
                     "nominate" => ("say", json!({"text":"Pass."})),
                     "vote" => ("vote", json!({"nominee":1,"support":true})),
                     other => panic!("unexpected wake {other}"),
