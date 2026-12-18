@@ -10,6 +10,8 @@ pub struct Seat {
     pub ghost_vote_available: bool,
     /// True character in the Grimoire.
     pub true_character: Option<Character>,
+    /// Character originally assigned, retained across in-game transformations.
+    pub starting_character: Option<Character>,
     /// Drunk face; `None` if player knows their true character label.
     pub believed_character: Option<Character>,
     pub poisoned: bool,
@@ -29,6 +31,7 @@ impl Seat {
             alive: true,
             ghost_vote_available: true,
             true_character: None,
+            starting_character: None,
             believed_character: None,
             poisoned: false,
             is_drunk_outsider: false,

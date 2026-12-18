@@ -163,11 +163,16 @@ line, schema field `v` (currently `1`). Survives quit; not under the deleted wor
 | `game_start` | After launch | Per-seat `model`, `true_character`, `team`, seed, host model |
 | `death` | Exec / night / day kill | Survival metrics (`cause`: `executed` \| `night` \| `day`, event-time `phase`) |
 | `nomination` | Someone is put on the block | Social targeting later |
-| `game_end` | Engine `Ended` | `winner`, `reason`, per-seat `won` |
+| `game_end` | Engine `Ended` | `winner`, `reason`, per-seat `won`, starting and final roles |
 | `game_abort` | Quit before end | Filter incomplete runs |
 | `tick_usage` | Each headless tick with `end.usage` | Token spend + cumulative + optional context window |
 
 Chat and full tool traces are **not** in this file (see the debug log / action feed for those).
+
+Seat snapshots include `starting_character` and `starting_character_type` alongside the
+current `true_character` and `character_type`. Assignment history and the leaderboard's role
+distribution count starting roles so a minion who becomes the Imp is counted as a minion.
+For older records, the reader matches the starting seat by `run_id` and seat number. It uses the final role when the start record is unavailable.
 
 ## Debug log
 

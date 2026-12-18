@@ -438,6 +438,7 @@ impl Game {
                 .find(|s| s.id == a.seat)
                 .ok_or(GameError::NoSuchSeat)?;
             seat.true_character = Some(a.true_character);
+            seat.starting_character = Some(a.true_character);
             seat.is_drunk_outsider = a.true_character == Character::Drunk;
             seat.believed_character = a.believed_character;
         }

@@ -125,7 +125,8 @@ pub fn node_key(backend: &str, model: &str) -> String {
 /// per-game team contrasts, from every `game_end` event (one per *completed* game).
 /// These are the same games the leaderboard rates — an aborted game (`game_abort`)
 /// produces no eval signal, so counting it would balance against games that never
-/// mattered; `game_start`/`game_abort` are ignored. A missing file or unreadable lines
+/// mattered. Legacy starts supply original roles only when paired with an end.
+/// A missing file or unreadable lines
 /// yield an empty history, and the caller falls back to a random assignment.
 ///
 /// Each contest is the game's `z` vector: `model → (its Good seats / Good total) − (its
@@ -136,6 +137,7 @@ pub fn read_history(path: &Path) -> History {
     let Ok(text) = std::fs::read_to_string(path) else {
         return out;
     };
+    let mut starts = HashMap::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -144,9 +146,23 @@ pub fn read_history(path: &Path) -> History {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if v.get("event").and_then(Value::as_str) != Some("game_end") {
-            continue;
-        }
+        let run = v.get("run_id").and_then(Value::as_str);
+        let start = match v.get("event").and_then(Value::as_str) {
+            Some("game_start") => {
+                if let Some(id) = run {
+                    starts.insert(id.to_owned(), v);
+                }
+                continue;
+            }
+            Some("game_abort") => {
+                if let Some(id) = run {
+                    starts.remove(id);
+                }
+                continue;
+            }
+            Some("game_end") => run.and_then(|id| starts.remove(id)),
+            _ => continue,
+        };
         let Some(seats) = v.get("seats").and_then(Value::as_array) else {
             continue;
         };
@@ -171,10 +187,29 @@ pub fn read_history(path: &Path) -> History {
                     _ => {}
                 }
             }
-            if let Some(ct) = s.get("character_type").and_then(Value::as_str) {
+            // Older logs have a final snapshot only. Match the initial seat
+            // by id, even if the snapshots were written in different orders.
+            let assigned = start
+                .as_ref()
+                .and_then(|g| g.get("seats")?.as_array())
+                .and_then(|seats| {
+                    let id = s.get("seat")?.as_u64()?;
+                    seats.iter().find(|a| a["seat"].as_u64() == Some(id))
+                });
+            if let Some(ct) = s
+                .get("starting_character_type")
+                .and_then(Value::as_str)
+                .or_else(|| assigned?.get("character_type")?.as_str())
+                .or_else(|| s.get("character_type").and_then(Value::as_str))
+            {
                 *entry.role_type.entry(ct.to_string()).or_insert(0) += 1;
             }
-            if let Some(r) = s.get("true_character").and_then(Value::as_str) {
+            if let Some(r) = s
+                .get("starting_character")
+                .and_then(Value::as_str)
+                .or_else(|| assigned?.get("true_character")?.as_str())
+                .or_else(|| s.get("true_character").and_then(Value::as_str))
+            {
                 *entry.role.entry(r.to_string()).or_insert(0) += 1;
             }
         }
@@ -836,6 +871,28 @@ mod tests {
         assert_eq!(g.team_n("Evil"), 0, "aborted/started games must not count");
         assert_eq!(g.type_n("Townsfolk"), 1);
         assert_eq!(g.role_n("Empath"), 1);
+    }
+
+    #[test]
+    fn read_model_stats_counts_starting_minion_after_conversion() {
+        let path =
+            std::env::temp_dir().join(format!("botc_balance_{}.jsonl", uuid::Uuid::new_v4()));
+        let lines = [
+            r#"{"event":"game_start","run_id":"a","seats":[{"seat":3,"character_type":"Minion","true_character":"Spy"}]}"#,
+            r#"{"event":"game_end","run_id":"a","seats":[{"seat":3,"model":"m","team":"Evil","character_type":"Demon","true_character":"Imp"}]}"#,
+            r#"{"event":"game_end","seats":[{"model":"m","team":"Evil","character_type":"Demon","true_character":"Imp","starting_character_type":"Minion","starting_character":"Scarlet Woman"}]}"#,
+            r#"{"event":"game_end","seats":[{"model":"m","team":"Evil","character_type":"Demon","true_character":"Imp"}]}"#,
+        ];
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        let stats = read_model_stats(&path);
+        let _ = std::fs::remove_file(&path);
+        let m = &stats["m"];
+        assert_eq!(m.games, 3);
+        assert_eq!(m.role_n("Spy"), 1);
+        assert_eq!(m.type_n("Demon"), 1);
+        assert_eq!(m.type_n("Minion"), 2);
+        assert_eq!(m.role_n("Imp"), 1);
+        assert_eq!(m.role_n("Scarlet Woman"), 1);
     }
 
     #[test]

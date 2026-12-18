@@ -198,6 +198,7 @@ pub fn seats_snapshot(game: &Game, agents: &[AgentConfig]) -> Vec<Value> {
             // ranking key composes to the bare model.
             let backend = agent.map(|a| a.backend.as_str()).unwrap_or("grok");
             let true_c = s.true_character;
+            let starting_c = s.starting_character;
             let believed = s.believed_character.or(true_c);
             json!({
                 "seat": s.id.0,
@@ -205,6 +206,8 @@ pub fn seats_snapshot(game: &Game, agents: &[AgentConfig]) -> Vec<Value> {
                 "model": model,
                 "backend": backend,
                 "true_character": true_c.map(|c| c.display_name()),
+                "starting_character": starting_c.map(|c| c.display_name()),
+                "starting_character_type": starting_c.map(|c| format!("{:?}", c.character_type())),
                 "believed_character": believed.map(|c| c.display_name()),
                 "team": true_c.map(|c| format!("{:?}", c.team())),
                 "character_type": true_c.map(|c| format!("{:?}", c.character_type())),
@@ -542,6 +545,8 @@ mod tests {
         assert_eq!(seats.len(), 5);
         assert_eq!(seats[0]["model"], "model-a");
         assert_eq!(seats[0]["true_character"], "Empath");
+        assert_eq!(seats[0]["starting_character"], "Empath");
+        assert_eq!(seats[0]["starting_character_type"], "Townsfolk");
         assert_eq!(seats[0]["team"], "Good");
         assert_eq!(seats[4]["model"], "model-b");
         assert_eq!(seats[4]["team"], "Evil");
@@ -632,6 +637,17 @@ mod tests {
         assert_eq!(records[1]["cause"], "night");
         assert_eq!(records[1]["model"], "m3");
         assert_eq!(records[1]["phase"], json!({"kind": "night", "night": 2}));
+    }
+
+    #[test]
+    fn snapshot_preserves_starting_minion_when_it_becomes_imp() {
+        let mut game = five_seat_game();
+        game.seats[3].true_character = Some(Character::Imp);
+        let seats = seats_snapshot(&game, &[]);
+        assert_eq!(seats[3]["true_character"], "Imp");
+        assert_eq!(seats[3]["character_type"], "Demon");
+        assert_eq!(seats[3]["starting_character"], "Poisoner");
+        assert_eq!(seats[3]["starting_character_type"], "Minion");
     }
 
     #[test]
