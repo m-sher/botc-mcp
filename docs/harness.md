@@ -140,6 +140,7 @@ time since the active agent's last tool call and elapsed game time.
 | **2 Calls** | Inspect engine calls. Click a row for arguments and results. Press `f` to filter out routine reads. |
 | **3 Agent** | Select a seat to read its stream and see token and reconnect counts. Press `h` to toggle thinking and `w` to follow the active agent. |
 | **4 Split** | See the board, calls and selected stream together. Below 96 columns, calls and the stream stack beside the board. |
+| **5 Guesses** | Compare each player’s private guesses against the actual roles at dawn. |
 
 **The Table is an operator view.** Its Town square uses the public event log.
 The adjacent Grimoire shows hidden information. Click a Grimoire seat to open its
@@ -291,8 +292,13 @@ one current character guess per seat, including their own, in order from P0.
 The harness checks names against the script and gives no feedback on accuracy.
 
 The round runs in parallel. Discussion starts when everyone submits or after
-120 seconds. The harness keeps each player's latest submission in memory and
-includes it only in that player's later wake prompts, even after a reconnect.
+120 seconds. Each player receives their own latest submission in later wake
+prompts, even after a reconnect. The operator can review all mornings in
+**5 Guesses** until the TUI closes. Each column belongs to the player who
+submitted the guesses. Each row identifies the seat they guessed. A check
+marks an exact match against the true character at that dawn. Use **← →**
+for more columns, **↑ ↓** for seats, **[ ]** for earlier or later mornings,
+and **End** to follow the latest morning.
 Guesses stay out of public chat, the Storyteller's prompts, the Calls panel
 and the results log. As with other private information, agents may mention
 their suspicions in later speech or reasoning.

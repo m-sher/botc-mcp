@@ -259,15 +259,24 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         button(f, app, &mut footer, "q Quit", key('q'), false);
         text(f, footer, " Click a control or use ↑↓ and ←→", MUTED);
     } else {
-        let [mut tabs, content] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
+        let compact = area.width < 61;
+        let [nav, content] = Layout::vertical([
+            Constraint::Length(if compact { 2 } else { 1 }),
+            Constraint::Min(1),
+        ])
+        .areas(body);
+        let mut tabs = row(nav, 0);
         for (c, label, v) in [
             ('0', "0 Table", View::Overview),
             ('1', "1 Board", View::Board),
             ('2', "2 Calls", View::Feed),
             ('3', "3 Agent", View::Stream),
             ('4', "4 Split", View::Split),
+            ('5', "5 Guesses", View::Guesses),
         ] {
+            if compact && v == View::Stream {
+                tabs = row(nav, 1);
+            }
             button(f, app, &mut tabs, label, key(c), app.view == v);
         }
         button(f, app, &mut tabs, "? Help", key('?'), false);
@@ -296,6 +305,45 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             false,
         );
         match app.view {
+            View::Guesses if area.width < 63 => {
+                for (label, code) in [
+                    ("[", KeyCode::Char('[')),
+                    ("]", KeyCode::Char(']')),
+                    ("←", KeyCode::Left),
+                    ("→", KeyCode::Right),
+                ] {
+                    button(f, app, &mut footer, label, Action::Key(code), false);
+                }
+                text(f, status, " [ ] Day   ← → Players   ↑ ↓ Seats", MUTED);
+                return;
+            }
+            View::Guesses => {
+                button(f, app, &mut footer, "[ Earlier", key('['), false);
+                button(f, app, &mut footer, "] Later", key(']'), false);
+                button(
+                    f,
+                    app,
+                    &mut footer,
+                    "← Prev",
+                    Action::Key(KeyCode::Left),
+                    false,
+                );
+                button(
+                    f,
+                    app,
+                    &mut footer,
+                    "→ Next",
+                    Action::Key(KeyCode::Right),
+                    false,
+                );
+                text(
+                    f,
+                    status,
+                    " ← → Players    ↑ ↓ Seats    [ ] Day    ✓ Correct at dawn",
+                    MUTED,
+                );
+                return;
+            }
             View::Feed => button(
                 f,
                 app,
@@ -402,6 +450,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "0 or Esc         Table conversation and votes",
             "1 / 2 / 3        Board / calls / agent stream",
             "4                Split view with all three panels",
+            "5                Private guesses · ← → players · [ ] day",
             "w                Follow the active agent",
             "Tab / Shift+Tab  Next / previous agent",
             "↑ ↓ / PgUp PgDn  Scroll current view or stream in Split",
@@ -533,6 +582,54 @@ mod tests {
         press(&mut app, key('a'));
         assert_eq!(app.seat_choices[0].model, "other/two:free");
         assert!(!app.should_quit && app.game_id.is_none());
+    }
+
+    #[test]
+    fn operator_can_compare_dawns_without_changing_player_context() {
+        let mut app = table();
+        let mut game = Game::create((0..5).map(|i| format!("P{i}")).collect(), 42)
+            .unwrap()
+            .game;
+        game.phase = Phase::Day {
+            day: 1,
+            stage: crate::game::DayStage::Discussion,
+        };
+        game.seats[0].true_character = Some(Character::Mayor);
+        let id = app.store.lock().unwrap().insert(game);
+        app.game_id = Some(id.0);
+        app.wake.set_game_id(id.0);
+        app.focus = Focus::Monitor;
+        press(&mut app, key('5'));
+        assert!(screen(&mut app, 80, 20).join("\n").contains("first dawn"));
+        let actor = WakeActor::Player(SeatId(0));
+        app.wake.await_turn(&app.store, actor, "P0", Duration::ZERO);
+        {
+            let mut store = app.store.lock().unwrap();
+            let game = store.get_mut(id).unwrap();
+            app.wake.submit_guesses(game,actor,None,&serde_json::json!({"day":1,"roles":["Mayor","Fortune Teller","Spy","Imp","Monk"]})).unwrap();
+            game.seats[0].true_character = Some(Character::Imp);
+            game.phase = Phase::Day {
+                day: 2,
+                stage: crate::game::DayStage::Discussion,
+            };
+        }
+        let wake = app.wake.await_turn(&app.store, actor, "P0", Duration::ZERO);
+        assert!(wake["prompt"].as_str().unwrap().contains("P0=Mayor"));
+        let today = screen(&mut app, 100, 26).join("\n");
+        assert!(today.contains("Day 2   0/5") && today.contains("P0    Imp"));
+        press(&mut app, key('['));
+        let earlier = screen(&mut app, 100, 26).join("\n");
+        assert!(earlier.contains("Day 1   1/5") && earlier.contains("P0    Mayor"));
+        assert!(earlier.contains("✓ Mayor") && earlier.contains("Fortune Teller"));
+        app.on_key(KeyCode::Right);
+        let narrow = screen(&mut app, 38, 13).join("\n");
+        assert!(narrow.contains("Missed") && !narrow.contains("✓ Mayor"));
+        press(&mut app, Action::Key(KeyCode::End));
+        assert!(screen(&mut app, 100, 26).join("\n").contains("Day 2   0/5"));
+        assert_eq!(
+            app.wake.await_turn(&app.store, actor, "P0", Duration::ZERO),
+            wake
+        );
     }
 
     #[test]

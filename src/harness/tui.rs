@@ -35,6 +35,7 @@ use crate::mcp_server::{self, SharedStore};
 use crate::roles::{Character, CharacterType};
 use crate::tools;
 
+mod guesses;
 mod setup;
 mod table;
 mod ui;
@@ -134,6 +135,7 @@ fn openrouter_presets(model: &str, models: &str) -> Vec<String> {
 enum View {
     #[default]
     Overview,
+    Guesses,
     Split,
     Board,
     Feed,
@@ -142,6 +144,7 @@ enum View {
 
 struct App {
     view: View,
+    guesses: guesses::Viewport,
     help: bool,
     help_scroll: u16,
     confirm_quit: bool,
@@ -265,6 +268,7 @@ impl App {
         let mut app = Self {
             focus: Focus::Setup,
             view: View::Overview,
+            guesses: Default::default(),
             help: false,
             help_scroll: 0,
             confirm_quit: false,
@@ -562,6 +566,14 @@ impl App {
             }
             return;
         }
+        if self.view == View::Guesses {
+            match m.kind {
+                MouseEventKind::ScrollUp => self.on_key(KeyCode::Up),
+                MouseEventKind::ScrollDown => self.on_key(KeyCode::Down),
+                _ => {}
+            }
+            return;
+        }
         match m.kind {
             MouseEventKind::ScrollUp if point_in_rect(self.story_area, x, y) => {
                 self.story_scroll = self.story_scroll.saturating_add(3)
@@ -814,6 +826,10 @@ impl App {
                 self.view = View::Overview;
                 self.board_scroll = None;
             }
+            KeyCode::Char('5') if monitor => self.view = View::Guesses,
+            _ if monitor
+                && self.view == View::Guesses
+                && self.guesses.navigate(code, &self.wake) => {}
             KeyCode::Char('4') if monitor => {
                 self.view = View::Split;
                 self.board_scroll = None;
@@ -2430,6 +2446,7 @@ fn board_snapshot(app: &App) -> Option<BoardSnapshot> {
 
 fn draw_monitor(f: &mut Frame, area: Rect, app: &mut App) {
     let [board, feed, stream] = match app.view {
+        View::Guesses => return guesses::draw(f, area, app),
         View::Overview => return table::draw(f, area, app),
         View::Split if area.width < 96 => {
             let [left, right] =

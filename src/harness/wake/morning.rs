@@ -5,8 +5,15 @@ const WINDOW: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub(super) struct Morning {
-    round: Option<(u32, Instant)>,
-    guesses: HashMap<SeatId, (u32, Vec<&'static str>)>,
+    rounds: Vec<GuessRound>,
+}
+
+#[derive(Clone)]
+pub(crate) struct GuessRound {
+    pub day: u32,
+    pub actual: Vec<&'static str>,
+    pub guesses: HashMap<SeatId, Vec<&'static str>>,
+    pub deadline: Instant,
 }
 
 fn discussion_day(game: &Game) -> Option<u32> {
@@ -22,29 +29,37 @@ fn discussion_day(game: &Game) -> Option<u32> {
 impl Morning {
     #[cfg(test)]
     pub(super) fn expire(&mut self) {
-        self.round.as_mut().unwrap().1 = Instant::now();
+        self.rounds.last_mut().unwrap().deadline = Instant::now();
     }
 
     pub(super) fn start(&mut self, game: &Game, now: Instant) {
-        if let Some(day) = discussion_day(game) {
-            if self.round.is_none_or(|(d, _)| d != day) {
-                self.round = Some((day, now + WINDOW));
-            }
+        let Some(day) = discussion_day(game) else {
+            return;
+        };
+        if self.rounds.last().is_none_or(|r| r.day != day) {
+            self.rounds.push(GuessRound {
+                day,
+                actual: game
+                    .seats
+                    .iter()
+                    .map(|s| s.true_character.map_or("?", |c| c.display_name()))
+                    .collect(),
+                guesses: HashMap::new(),
+                deadline: now + WINDOW,
+            });
         }
     }
 
     pub(super) fn plan(&self, game: &Game) -> Option<Vec<SchedTarget>> {
         let day = discussion_day(game)?;
-        if self
-            .round
-            .is_some_and(|(d, end)| d == day && Instant::now() >= end)
-        {
+        let round = self.rounds.last().filter(|r| r.day == day);
+        if round.is_some_and(|r| Instant::now() >= r.deadline) {
             return None;
         }
         let pending: Vec<_> = game
             .seats
             .iter()
-            .filter(|s| self.guesses.get(&s.id).is_none_or(|(d, _)| *d != day))
+            .filter(|s| round.is_none_or(|r| !r.guesses.contains_key(&s.id)))
             .map(|s| SchedTarget::Player {
                 seat: s.id,
                 task: PlayerTask::Morning {
@@ -60,7 +75,12 @@ impl Morning {
         let WakeActor::Player(seat) = actor else {
             return;
         };
-        if let Some((day, roles)) = self.guesses.get(&seat) {
+        if let Some((day, roles)) = self
+            .rounds
+            .iter()
+            .rev()
+            .find_map(|r| r.guesses.get(&seat).map(|roles| (r.day, roles)))
+        {
             let guesses = roles
                 .iter()
                 .enumerate()
@@ -76,6 +96,13 @@ impl Morning {
 }
 
 impl WakeCoordinator {
+    pub(crate) fn operator_guesses(&self, index: Option<usize>) -> Option<(GuessRound, usize)> {
+        let g = self.inner.lock().unwrap();
+        let rounds = &g.morning.as_ref()?.rounds;
+        let latest = rounds.len().checked_sub(1)?;
+        Some((rounds[index.unwrap_or(latest).min(latest)].clone(), latest))
+    }
+
     pub fn with_morning_guesses() -> Self {
         let coord = Self::new();
         coord.inner.lock().unwrap().morning = Some(Morning::default());
@@ -125,9 +152,11 @@ impl WakeCoordinator {
             .collect::<Result<Vec<_>, _>>()?;
         g.morning
             .as_mut()
+            .and_then(|m| m.rounds.last_mut())
+            .filter(|r| r.day == day)
             .ok_or(STALE_WAKE)?
             .guesses
-            .insert(seat, (day, roles));
+            .insert(seat, roles);
         g.outstanding.remove(&actor);
         g.last_seen.insert(actor, Instant::now());
         self.cv.notify_all();
