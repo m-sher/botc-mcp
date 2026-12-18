@@ -1,5 +1,8 @@
 //! Spawn headless agent sessions with per-agent MCP access.
 
+mod claude_models;
+pub(crate) use claude_models::valid_claude_id;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -73,10 +76,8 @@ pub struct HarnessConfig {
     pub grok_bin: PathBuf,
     /// Path to the `claude` (Claude Code) binary for claude-backed seats.
     pub claude_bin: PathBuf,
-    /// Claude models offered in the setup picker (curated — there is no `claude models`
-    /// subcommand). Filled at TUI start; the default is [`Self::claude_model`].
     pub claude_models: Vec<String>,
-    /// Default claude model — the starting pick / fallback for a claude seat.
+    pub claude_catalog_cached: bool,
     pub claude_model: String,
     pub openrouter_models: Vec<String>,
     pub openrouter_model: String,
@@ -111,7 +112,8 @@ impl Default for HarnessConfig {
             // (mirrors grok's available_models staying empty here).
             claude_bin: PathBuf::from("claude"),
             claude_models: Vec::new(),
-            claude_model: "claude-opus-5".into(),
+            claude_catalog_cached: false,
+            claude_model: claude_models::FALLBACK[0].into(),
             openrouter_models: Vec::new(),
             openrouter_model: "openrouter/auto".into(),
             openrouter_reasoning: Default::default(),
@@ -188,20 +190,20 @@ pub fn find_claude() -> PathBuf {
     PathBuf::from("claude")
 }
 
-/// Curated Claude model ids for the setup picker (there is no `claude models` CLI).
-/// Full ids only — the bare id is what lands in the corpus, so it must be stable and
-/// never the `opus`/`sonnet` alias. The first entry is the default.
 pub fn load_claude_models() -> Vec<String> {
-    [
-        "claude-opus-5",
-        "claude-opus-4-8",
-        "claude-sonnet-5",
-        "claude-fable-5",
-        "claude-haiku-4-5-20251001",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
+    claude_models::catalog().0
+}
+
+impl HarnessConfig {
+    pub(crate) fn load_claude_models(&mut self) {
+        (self.claude_models, self.claude_catalog_cached) = claude_models::catalog();
+        self.claude_model = self
+            .claude_models
+            .iter()
+            .find(|id| id.starts_with("claude-opus-"))
+            .unwrap_or(&self.claude_models[0])
+            .clone();
+    }
 }
 
 /// Parse the human-readable output of `grok models`.

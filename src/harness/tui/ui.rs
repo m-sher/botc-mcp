@@ -237,7 +237,10 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             Action::Key(KeyCode::Enter),
             true,
         );
-        if app.seat_choices[app.setup_row - 1].backend == Backend::OpenRouter {
+        if matches!(
+            app.seat_choices[app.setup_row - 1].backend,
+            Backend::OpenRouter | Backend::Claude
+        ) {
             button(
                 f,
                 app,
@@ -440,7 +443,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "+ / -            Change the number of players",
             "← →              Change count or cycle models",
             "b                Switch backend for this seat",
-            "/                Search this backend or enter an OpenRouter ID",
+            "/                Search models or enter a Claude or OpenRouter ID",
             "a / p            Copy to all seats / players only",
             "t / Shift+T      Cycle reasoning / choose a budget",
             "r                Reroll roles using assignment history",
@@ -554,6 +557,32 @@ mod tests {
             row: r.y,
             modifiers: crossterm::event::KeyModifiers::NONE,
         });
+    }
+
+    #[test]
+    fn claude_picker_accepts_exact_ids_and_keeps_them_in_the_session() {
+        let mut app = table();
+        app.cfg.claude_models = vec!["claude-opus-5-5".into()];
+        press(&mut app, Action::Backend(Backend::Claude));
+        press(&mut app, key('/'));
+        assert!(screen(&mut app, 100, 26)
+            .join("\n")
+            .contains("Built-in list"));
+        for id in ["opus", "claude-invalid", "claude-6 --flag"] {
+            app.model_picker.as_mut().unwrap().query = id.into();
+            press(&mut app, Action::Key(KeyCode::Tab));
+            assert!(app.model_picker.is_some());
+        }
+        for _ in 0..2 {
+            app.model_picker.as_mut().unwrap().query = "claude-opus-6".into();
+            press(&mut app, Action::Key(KeyCode::Tab));
+            assert_eq!(app.seat_choices[0].model, "claude-opus-6");
+            assert_eq!(app.cfg.claude_models.len(), 2);
+            press(&mut app, key('/'));
+        }
+        app.model_picker.as_mut().unwrap().query = "opus-5".into();
+        press(&mut app, Action::Key(KeyCode::Enter));
+        assert_eq!(app.seat_choices[0].model, "claude-opus-5-5");
     }
 
     #[test]

@@ -125,7 +125,17 @@ model or **All seats** to give the whole table the same backend and model.
 | `?` | Show shortcuts, backend paths and log locations |
 | `q` / Esc | Quit setup |
 
-Grok choices come from `grok models`. Claude Code uses a curated list.
+Grok choices come from `grok models`. At startup, the Claude picker reads the
+newest usable Claude Code catalog in `~/.claude/cache/model-catalog/` or
+`$CLAUDE_CONFIG_DIR/cache/model-catalog/` when configured. It skips disabled
+and deprecated entries and defaults to the first listed Opus model, or the
+first available model if Opus is absent. The picker labels the built-in
+fallback when the cache is missing or unreadable.
+
+For an unlisted Claude model, press `/`, type or paste a full versioned ID
+such as `claude-opus-5-5`, then press Tab. The ID stays in the picker for this
+session. Claude Code determines access when the agent runs.
+
 OpenRouter supports its catalog and exact IDs. Each agent keeps its selection across reconnects.
 
 ### Monitor screen

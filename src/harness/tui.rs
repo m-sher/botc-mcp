@@ -25,8 +25,8 @@ use crate::game::{Game, GameId, Phase, RoleAssignment, SeatId, StChoiceMode, Sta
 use crate::harness::action_log::{ActionKind, ActionLog, ActorLabel};
 use crate::harness::agents::{
     agent_mcp_bin_ok, cycle_in_list, find_agent_mcp_bin, find_claude, find_grok,
-    load_claude_models, resolve_agent_mcp_bin_for_display, AgentConfig, AgentPool, AgentRole,
-    Backend, HarnessConfig, LineKind, LogLine,
+    resolve_agent_mcp_bin_for_display, valid_claude_id, AgentConfig, AgentPool, AgentRole, Backend,
+    HarnessConfig, LineKind, LogLine,
 };
 use crate::harness::scheduler::SchedTarget;
 use crate::harness::socket::SocketServer;
@@ -234,8 +234,7 @@ impl App {
         };
         // Grok discovery supplies the choices for Grok seats.
         let models_note = cfg.load_models_from_grok();
-        // Claude models are a curated static list (no `claude models` CLI).
-        cfg.claude_models = load_claude_models();
+        cfg.load_claude_models();
         let presets = openrouter_presets(
             &std::env::var("OPENROUTER_MODEL").unwrap_or_default(),
             &std::env::var("OPENROUTER_MODELS").unwrap_or_default(),
@@ -738,7 +737,10 @@ impl App {
                 self.status.clear();
             }
             KeyCode::Enter | KeyCode::Tab => {
-                let model = if code == KeyCode::Tab && backend == Backend::OpenRouter {
+                let model = if code == KeyCode::Tab && backend == Backend::Claude {
+                    let id = picker.query.trim();
+                    valid_claude_id(id).then(|| id.to_string())
+                } else if code == KeyCode::Tab && backend == Backend::OpenRouter {
                     let id = picker.query.trim();
                     valid_openrouter_id(id).then(|| id.to_string())
                 } else {
@@ -748,6 +750,9 @@ impl App {
                         .or_else(|| picker.matches(models).first().map(|m| m.to_string()))
                 };
                 if let Some(model) = model {
+                    if backend == Backend::Claude && !self.cfg.claude_models.contains(&model) {
+                        self.cfg.claude_models.push(model.clone());
+                    }
                     if backend == Backend::OpenRouter
                         && !self.cfg.openrouter_models.contains(&model)
                     {
@@ -759,6 +764,8 @@ impl App {
                 } else {
                     self.status = if backend == Backend::OpenRouter {
                         "Select a match or use Tab for an exact provider/model ID."
+                    } else if backend == Backend::Claude {
+                        "Choose a match or press Tab with a full ID such as claude-opus-5-5."
                     } else {
                         "No match. Try a different search."
                     }

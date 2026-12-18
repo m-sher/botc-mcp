@@ -334,6 +334,12 @@ pub(super) fn picker(f: &mut Frame, area: Rect, app: &mut App) {
     );
     let status = if router {
         app.catalog_note.as_str()
+    } else if choice.backend == Backend::Claude {
+        if app.cfg.claude_catalog_cached {
+            "Claude Code cache · Tab uses a full claude-… ID."
+        } else {
+            "Built-in list · Tab uses a full claude-… ID."
+        }
     } else {
         "Click a model or use ↑ ↓ and Enter."
     };
@@ -354,6 +360,8 @@ pub(super) fn picker(f: &mut Frame, area: Rect, app: &mut App) {
             row(inner, 3),
             if router {
                 " No match. Tab uses an exact provider/model ID."
+            } else if choice.backend == Backend::Claude {
+                " No match. Tab uses a full Claude ID, e.g. claude-opus-5-5."
             } else {
                 " No match. Clear the search to see all models."
             },
