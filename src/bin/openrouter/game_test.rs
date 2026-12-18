@@ -49,6 +49,7 @@ fn scripted_openrouter_table_plays_through_the_socket_to_a_win() {
         .enumerate()
     {
         let mut client = SocketClient::connect(&path).unwrap();
+        let mut probe = SocketClient::connect(&path).unwrap();
         let send = send.clone();
         workers.push(thread::spawn(move || {
             let host = i == 5;
@@ -68,7 +69,10 @@ fn scripted_openrouter_table_plays_through_the_socket_to_a_win() {
             let mut turns = 0;
             let mut nominated = false;
             let mut opened = false;
-            let mut complete = |messages: &[Value], _: &mut dyn Write| {
+            let mut complete = |wake_id: &str, messages: &[Value], _: &mut dyn Write| {
+                assert!(probe.wake_current(token.as_str(), id.0, wake_id).unwrap());
+                assert!(!probe.wake_current("invalid", id.0, wake_id).unwrap());
+                assert!(!probe.wake_current(token.as_str(), id.0, "old-wake").unwrap());
                 turns += 1;
                 assert!(turns <= 12);
                 let context = json!(messages).to_string();

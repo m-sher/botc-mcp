@@ -74,6 +74,12 @@ struct WakeEnvelope {
     deliveries: u32,
 }
 
+#[derive(Default)]
+pub(crate) struct TurnCheck<'a> {
+    pub gated: bool,
+    pub expected: Option<&'a str>,
+}
+
 struct Inner {
     game_id: Option<u64>,
     rotation: usize,
@@ -258,6 +264,19 @@ impl WakeCoordinator {
         !actors.is_empty() && actors.iter().all(|a| g.waiters.contains_key(a))
     }
 
+    /// Probes leave delivery counts, activity timestamps and stall timers untouched.
+    pub(crate) fn is_current(
+        &self,
+        game: &Game,
+        id: GameId,
+        actor: WakeActor,
+        expected: &str,
+    ) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.game_id == Some(id.0)
+            && current_wake(game, &g, actor).is_some_and(|env| env.wake_id == expected)
+    }
+
     /// Run a game tool under the caller's store lock, with the wake mailbox
     /// locked from authorization through completion. Every gated action needs
     /// a delivered wake for this exact engine wait, still in the live plan.
@@ -267,7 +286,7 @@ impl WakeCoordinator {
         game_id: Option<GameId>,
         actor: Option<WakeActor>,
         tool: &str,
-        gated: bool,
+        check: TurnCheck<'_>,
         invoke: F,
     ) -> Result<Value, String>
     where
@@ -277,21 +296,21 @@ impl WakeCoordinator {
         let game = game_id
             .filter(|id| Some(id.0) == g.game_id)
             .and_then(|id| store.get(id));
-        let completed = game.zip(actor).and_then(|(game, actor)| {
+        let current = game
+            .zip(actor)
+            .and_then(|(game, actor)| current_wake(game, &g, actor));
+        if let Some(expected) = check.expected {
+            if current.is_none_or(|env| env.wake_id != expected) {
+                return Err(STALE_WAKE.into());
+            }
+        }
+        let completed = current
+            .filter(|env| tool_completes_wake(tool, &env.target))
+            .map(|env| env.target.clone());
+        if let Some((_, actor)) = game.zip(actor) {
             g.last_seen.insert(actor, Instant::now());
-            let plan = live_plan(game, &g);
-            let sig = wait_signature(game, g.rotation);
-            g.outstanding
-                .get(&actor)
-                .filter(|env| {
-                    g.stage_key == stage_key_of(game)
-                        && env.wait_sig == sig
-                        && plan_still_contains(&plan, env)
-                        && tool_completes_wake(tool, &env.target)
-                })
-                .map(|env| env.target.clone())
-        });
-        if gated && actor.is_some() && completed.is_none() {
+        }
+        if check.gated && actor.is_some() && completed.is_none() {
             return Err(format!(
                 "not your turn: `{tool}` is only legal when it is your scheduled turn. \
                  Call await_turn and act on the wake it returns."
@@ -355,9 +374,14 @@ impl WakeCoordinator {
     fn note_tool_success(&self, store: &SharedStore, actor: WakeActor, tool: &str) {
         let mut st = store.lock().unwrap();
         let game_id = self.game_id().map(GameId);
-        self.run_tool(&mut st, game_id, Some(actor), tool, false, |_| {
-            Ok(json!({}))
-        })
+        self.run_tool(
+            &mut st,
+            game_id,
+            Some(actor),
+            tool,
+            TurnCheck::default(),
+            |_| Ok(json!({})),
+        )
         .unwrap();
     }
 
@@ -544,6 +568,17 @@ fn try_deliver(
 
         return Deliver::Idle;
     }
+}
+
+pub const STALE_WAKE: &str = "Scheduled turn expired";
+
+fn current_wake<'a>(game: &Game, guard: &'a Inner, actor: WakeActor) -> Option<&'a WakeEnvelope> {
+    let env = guard.outstanding.get(&actor)?;
+    (!guard.stopped
+        && guard.stage_key == stage_key_of(game)
+        && env.wait_sig == wait_signature(game, guard.rotation)
+        && plan_still_contains(&live_plan(game, guard), env))
+    .then_some(env)
 }
 
 /// Refresh stage and wait tracking without advancing the wall clock.
@@ -902,6 +937,53 @@ mod tests {
     }
 
     #[test]
+    fn expired_nomination_cannot_use_the_same_players_next_turn() {
+        let (store, gid, coord) = day_store(crate::game::DayStage::Nominations);
+        let actor = WakeActor::Player(SeatId(0));
+        let first = poll(&store, &coord, actor);
+        let old = first["wake_id"].as_str().unwrap();
+        let id = GameId(gid);
+        let current = |actor, expected: &str| {
+            coord.is_current(store.lock().unwrap().get(id).unwrap(), id, actor, expected)
+        };
+        for _ in 0..20 {
+            assert!(current(actor, old));
+            assert!(!current(WakeActor::Player(SeatId(1)), old));
+        }
+        assert_eq!(
+            coord.inner.lock().unwrap().outstanding[&actor].deliveries,
+            1
+        );
+        for _ in 0..STALL_ESCALATE {
+            elapse_stall_tick(&coord);
+            poll(&store, &coord, WakeActor::Host);
+        }
+        assert!(!current(actor, old));
+        store.lock().unwrap().get_mut(id).unwrap().phase = Phase::Day {
+            day: 2,
+            stage: crate::game::DayStage::Nominations,
+        };
+        let next = poll(&store, &coord, actor);
+        let new = next["wake_id"].as_str().unwrap();
+        assert_ne!(old, new);
+        let err = coord
+            .run_tool(
+                &mut store.lock().unwrap(),
+                Some(id),
+                Some(actor),
+                "nominate",
+                TurnCheck {
+                    gated: false,
+                    expected: Some(old),
+                },
+                |_| panic!("stale nomination reached engine"),
+            )
+            .unwrap_err();
+        assert_eq!(err, STALE_WAKE);
+        assert!(current(actor, new));
+    }
+
+    #[test]
     fn idle_nominations_advance_past_disconnected_seats_and_mixed_passes() {
         let (store, _, coord) = day_store(crate::game::DayStage::Nominations);
         assert_eq!(poll(&store, &coord, WakeActor::Host)["status"], "idle");
@@ -1028,7 +1110,10 @@ mod tests {
             Some(GameId(gid)),
             Some(WakeActor::Host),
             "skip_night_action",
-            true,
+            TurnCheck {
+                gated: true,
+                expected: None,
+            },
             |_| panic!("stale skip reached the engine"),
         );
         assert!(result.unwrap_err().contains("not your turn"));
@@ -1047,7 +1132,7 @@ mod tests {
                     Some(GameId(gid)),
                     Some(actor),
                     "say",
-                    false,
+                    TurnCheck::default(),
                     |st| {
                         st.get_mut(GameId(gid))
                             .unwrap()

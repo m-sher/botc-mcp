@@ -1547,6 +1547,13 @@ fn spawn_tick(
                         }
                     }
                 }
+                if backend == Backend::OpenRouter && line.contains("\"expired\"") {
+                    if let Ok(event) = serde_json::from_str::<Value>(&line) {
+                        if event["type"] == "expired" {
+                            crate::dlog!("EXPIRED {agent_role_label} wake_id={}", event["wake_id"]);
+                        }
+                    }
+                }
                 apply_event_for(backend, &log, &line);
             }
         })
@@ -1884,6 +1891,7 @@ pub fn parse_openrouter_stream_line_usage(line: &str) -> Option<TickUsage> {
 fn completed_thoughts(buffer: &mut String, line: &str) -> Option<String> {
     let event: Value = serde_json::from_str(line).ok()?;
     match event["type"].as_str()? {
+        "expired" => buffer.clear(),
         "thought" => buffer.push_str(event["text"].as_str()?),
         "usage" if !buffer.is_empty() => return Some(std::mem::take(buffer)),
         _ => {}
@@ -1900,7 +1908,9 @@ fn apply_openrouter_stream_event(log: &Mutex<Vec<LogLine>>, line: &str) {
     match v["type"].as_str() {
         Some("delta") => append_chunk(&mut guard, LineKind::Text, text),
         Some("thought") => append_chunk(&mut guard, LineKind::Thought, text),
-        Some("status") => push_full_line(&mut guard, LineKind::System, text.to_string()),
+        Some("status" | "expired") => {
+            push_full_line(&mut guard, LineKind::System, text.to_string())
+        }
         Some("text") => {
             for line in text.lines() {
                 push_full_line(&mut guard, LineKind::Text, line.to_string());
@@ -2090,6 +2100,8 @@ mod tests {
     fn private_log_collects_only_completed_reasoning() {
         let mut buffer = String::new();
         for event in [
+            r#"{"type":"thought","text":"stale"}"#,
+            r#"{"type":"expired"}"#,
             r#"{"type":"thought","text":"one"}"#,
             r#"{"type":"thought","text":" two"}"#,
             r#"{"type":"delta","text":"action"}"#,

@@ -59,7 +59,7 @@ fn awake_actions_use_only_allowed_tools_and_retain_private_context() {
         }
     };
     let mut count = 0;
-    let mut complete = |messages: &[Value], _: &mut dyn Write| {
+    let mut complete = |_: &str, messages: &[Value], _: &mut dyn Write| {
         let user = messages[1]["content"].as_str().unwrap();
         assert!(user.contains("1 evil neighbor"));
         assert!(user.contains("Empath role sheet"));
@@ -104,7 +104,7 @@ fn awake_actions_use_only_allowed_tools_and_retain_private_context() {
             .iter()
             .filter(|(name, _)| name == "get_private_state")
             .count(),
-        2
+        4
     );
     assert!(!calls.iter().any(|(name, _)| name == "get_host_state"));
     let events: Vec<Value> = String::from_utf8(output)
@@ -130,7 +130,7 @@ fn fatal_api_error_stops_without_retry() {
             Ok(json!({}))
         }
     };
-    let mut complete = |_: &[Value], _: &mut dyn Write| Err("API failure".into());
+    let mut complete = |_: &str, _: &[Value], _: &mut dyn Write| Err("API failure".into());
     let mut output = Vec::new();
     assert_eq!(
         game_loop(false, "", &mut call, &mut complete, &mut output),
@@ -151,11 +151,69 @@ fn repeated_invalid_responses_are_bounded() {
         }
     };
     let mut count = 0;
-    let mut complete = |_: &[Value], _: &mut dyn Write| {
+    let mut complete = |_: &str, _: &[Value], _: &mut dyn Write| {
         count += 1;
         Ok(completion("invalid"))
     };
     let mut output = Vec::new();
     assert!(game_loop(false, "", &mut call, &mut complete, &mut output).is_err());
     assert_eq!(count, 3 * MAX_INVALID);
+}
+
+#[test]
+fn expired_nomination_returns_to_waiting_without_retrying_or_exiting() {
+    for timing in ["before_retry", "during_request", "at_dispatch"] {
+        let mut wakes = VecDeque::from([
+            wake("old", "nominate"),
+            wake("new", "night_action"),
+            json!({"status":"game_over"}),
+        ]);
+        let mut reads = 0;
+        let mut actions = Vec::new();
+        let mut call = |name: &str, _: Value| match name {
+            "await_turn" => Ok(wakes.pop_front().unwrap()),
+            "get_public_log" => Ok(json!({})),
+            "get_private_state" => {
+                reads += 1;
+                if timing == "before_retry" && reads == 2 {
+                    return Err(STALE_WAKE.into());
+                }
+                Ok(json!({"snapshot":reads}))
+            }
+            "nominate" if timing == "at_dispatch" => Err(STALE_WAKE.into()),
+            "night_action" => {
+                actions.push(name.to_owned());
+                Ok(json!({}))
+            }
+            other => panic!("stale action {other}"),
+        };
+        let mut requests = Vec::new();
+        let mut complete = |id: &str, messages: &[Value], _: &mut dyn Write| {
+            requests.push(id.to_owned());
+            if id == "new" {
+                let prompt = messages[1]["content"].as_str().unwrap();
+                assert!(!prompt.contains("stale notes"));
+                assert!(!prompt.contains(STALE_WAKE));
+                return Ok(completion(r#"{"tool":"night_action","arguments":{}}"#));
+            }
+            match timing {
+                "before_retry" => Ok(completion("invalid")),
+                "during_request" => Err(STALE_WAKE.into()),
+                _ => Ok(completion(
+                    r#"{"tool":"nominate","arguments":{"target":1},"notes":"stale notes"}"#,
+                )),
+            }
+        };
+        let mut output = vec![];
+        game_loop(false, "", &mut call, &mut complete, &mut output).unwrap();
+        assert_eq!(requests, ["old", "new"]);
+        assert_eq!(actions, ["night_action"]);
+        assert_eq!(
+            String::from_utf8(output)
+                .unwrap()
+                .matches("Turn expired")
+                .count(),
+            1
+        );
+    }
 }

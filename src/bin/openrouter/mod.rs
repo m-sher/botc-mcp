@@ -10,6 +10,7 @@ use botc_mcp::mcp_server;
 use serde_json::{json, Value};
 
 use super::handle_line;
+use botc_mcp::harness::wake::STALE_WAKE;
 
 #[cfg(test)]
 mod game_test;
@@ -39,7 +40,10 @@ pub(super) fn run(
     let mut call = |name: &str, arguments: Value| {
         proxy_call(client, token, args.game_id, is_host, name, arguments)
     };
-    let mut complete = |messages: &[Value], out: &mut dyn Write| {
+    let game_id = args.game_id.ok_or("missing game id")?;
+    let mut probe =
+        SocketClient::connect(&args.socket).map_err(|_| "Cannot connect turn watcher")?;
+    let mut complete = |wake_id: &str, messages: &[Value], out: &mut dyn Write| {
         // Keep credentials out of process diagnostics.
         openrouter::chat(
             model,
@@ -47,6 +51,7 @@ pub(super) fn run(
             messages,
             args.openrouter_reasoning,
             &mut |kind, text| emit(out, json!({"type":kind, "text":text})),
+            || probe.wake_current(token, game_id, wake_id),
         )
         .map_err(|error| {
             error
@@ -72,7 +77,11 @@ fn proxy_call(
     let response = handle_line(client, token, game_id, is_host, &request.to_string())
         .ok_or("missing proxy response")?;
     let response: Value = serde_json::from_str(&response).map_err(|_| "invalid proxy response")?;
-    unwrap_result(response).map_err(|error| error.replace(token, "[redacted]"))
+    let value = unwrap_result(response).map_err(|error| error.replace(token, "[redacted]"))?;
+    if name == "await_turn" && value["status"] == "wake" {
+        client.bind_wake(Some(value["wake_id"].as_str().ok_or("missing wake id")?));
+    }
+    Ok(value)
 }
 
 fn unwrap_result(response: Value) -> Result<Value, String> {
@@ -244,7 +253,7 @@ fn game_loop(
     is_host: bool,
     kickoff: &str,
     call: &mut impl FnMut(&str, Value) -> Result<Value, String>,
-    complete: &mut impl FnMut(&[Value], &mut dyn Write) -> Result<Value, String>,
+    complete: &mut impl FnMut(&str, &[Value], &mut dyn Write) -> Result<Value, String>,
     output: &mut impl Write,
 ) -> Result<(), String> {
     let tools = tool_descriptors(is_host);
@@ -298,15 +307,6 @@ fn game_loop(
         } else {
             "get_private_state"
         };
-        let state =
-            call(state_tool, json!({})).map_err(|_| format!("could not read {state_tool}"))?;
-        if !is_host && state["character_label"] != character {
-            character = state["character_label"].clone();
-            if character.is_string() {
-                rules = call("get_character_rules", json!({"character": character}))
-                    .unwrap_or(Value::Null);
-            }
-        }
         let prompt = bounded_text(
             wake_context(wake["prompt"].as_str().unwrap_or_default()),
             MAX_RESULT_BYTES,
@@ -317,7 +317,25 @@ fn game_loop(
             &mut history,
             json!({"wake_kind": kind, "wake_id": prior_wake}),
         );
+        let wake_id = prior_wake.as_str().ok_or("missing wake id")?;
+        let mut expired = false;
         for _ in 0..MAX_ROUNDS {
+            let state = match call(state_tool, json!({})) {
+                Ok(value) => value,
+                Err(error) if error == STALE_WAKE => {
+                    expired = true;
+                    break;
+                }
+                Err(_) => return Err(format!("could not read {state_tool}")),
+            };
+            if !is_host && state["character_label"] != character {
+                character = state["character_label"].clone();
+                if character.is_string() {
+                    rules = call("get_character_rules", json!({"character": character}))
+                        .unwrap_or(Value::Null);
+                }
+            }
+
             let user = format!(
                 "Current wake:\n{prompt}\n\nCurrent {state_tool}:\n{}\n\nYour role rules:\n{}\n\nRecent interaction history:\n{}",
                 bounded(&state, MAX_RESULT_BYTES),
@@ -332,7 +350,13 @@ fn game_loop(
                 output,
                 json!({"type":"status", "text":format!("Requesting action · {kind}")}),
             )?;
-            let response = complete(&messages, output)?;
+            let response = match complete(wake_id, &messages, output) {
+                Err(error) if error == STALE_WAKE => {
+                    expired = true;
+                    break;
+                }
+                result => result?,
+            };
             emit(output, json!({"type":"usage", "usage":response["usage"]}))?;
             let content = response["choices"][0]["message"]["content"]
                 .as_str()
@@ -365,6 +389,10 @@ fn game_loop(
             } else {
                 Err("Tool unavailable for your agent role. Use the provided names.".into())
             };
+            if matches!(&result,Err(error) if error==STALE_WAKE) {
+                expired = true;
+                break;
+            }
             let success = result.is_ok();
             let result = match result {
                 Ok(value) => json!({"result":value}),
@@ -386,6 +414,12 @@ fn game_loop(
                     break;
                 }
             }
+        }
+        if expired {
+            emit(
+                output,
+                json!({"type":"expired","text":"Turn expired. Discarded stale request.","wake_id":wake_id}),
+            )?;
         }
         emit(output, json!({"type":"status","text":"Waiting for turn"}))?;
     }

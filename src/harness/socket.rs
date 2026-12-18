@@ -15,13 +15,15 @@ use serde_json::{json, Value};
 use crate::auth::Actor;
 use crate::game::GameId;
 use crate::harness::action_log::ActionLog;
-use crate::harness::wake::{WakeActor, WakeCoordinator, AWAIT_SERVER_BUDGET_SECS};
+use crate::harness::wake::{TurnCheck, WakeActor, WakeCoordinator, AWAIT_SERVER_BUDGET_SECS};
 use crate::mcp_server::{self, SharedStore};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
     pub id: u64,
     pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_wake: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -221,6 +223,26 @@ fn dispatch(
             result: Some(json!({"pong": true})),
             error: None,
         },
+        "wake_current" => {
+            let current = (|| {
+                let expected = req.expected_wake.as_deref()?;
+                let id = GameId(req.arguments["game_id"].as_u64()?);
+                let token = mcp_server::credential(&req.arguments).ok()??;
+                let st = store.lock().ok()?;
+                let game = st.get(id)?;
+                let actor = game
+                    .tokens
+                    .resolve(&crate::auth::Token::from_shared(token))?;
+                Some(wake.is_current(game, id, WakeActor::from_auth(actor), expected))
+            })()
+            .unwrap_or(false);
+            RpcResponse {
+                id: req.id,
+                ok: true,
+                result: Some(json!(current)),
+                error: None,
+            }
+        }
         "tool" => {
             let name = match req.name.as_deref() {
                 Some(n) => n,
@@ -237,7 +259,14 @@ fn dispatch(
             let outcome = match &token {
                 Err(e) => Err(e.clone()),
                 Ok(_) if name == "await_turn" => invoke_await_turn(store, wake, &req.arguments),
-                Ok(token) => invoke_game_tool(store, wake, name, &req.arguments, *token),
+                Ok(token) => invoke_game_tool(
+                    store,
+                    wake,
+                    name,
+                    &req.arguments,
+                    *token,
+                    req.expected_wake.as_deref(),
+                ),
             };
             let (ok, err, result_preview) = match &outcome {
                 Ok(v) if mcp_result_is_error(v) => {
@@ -284,6 +313,7 @@ fn invoke_game_tool(
     name: &str,
     args: &Value,
     token: Option<&str>,
+    expected_wake: Option<&str>,
 ) -> Result<Value, String> {
     // Resolve auth, authorize the specific wake, execute and consume the
     // completed wake within one store lock acquisition.
@@ -296,7 +326,18 @@ fn invoke_game_tool(
         .zip(token)
         .and_then(|(game, token)| game.tokens.resolve(&crate::auth::Token::from_shared(token)))
         .map(WakeActor::from_auth);
-    wake.run_tool(&mut st, game_id, actor, name, turn_gated_tool(name), |st| {
+    let check = TurnCheck {
+        expected: expected_wake,
+        gated: matches!(
+            name,
+            "open_nominations"
+                | "end_nominations"
+                | "close_vote"
+                | "host_decide"
+                | "skip_night_action"
+        ),
+    };
+    wake.run_tool(&mut st, game_id, actor, name, check, |st| {
         mcp_server::invoke_named_tool_locked(st, name, args.clone())
     })
 }
@@ -361,15 +402,6 @@ fn invoke_await_turn(
     }))
 }
 
-/// Host transitions require a delivered wake that still matches the live plan.
-/// The engine validates player actions against the game state.
-fn turn_gated_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "open_nominations" | "end_nominations" | "close_vote" | "host_decide" | "skip_night_action"
-    )
-}
-
 fn mcp_result_is_error(v: &Value) -> bool {
     v.get("isError").and_then(|b| b.as_bool()).unwrap_or(false)
 }
@@ -388,6 +420,7 @@ fn mcp_error_message(v: &Value) -> String {
 pub struct SocketClient {
     stream: UnixStream,
     next_id: u64,
+    expected_wake: Option<String>,
 }
 
 impl SocketClient {
@@ -395,11 +428,49 @@ impl SocketClient {
         let stream = UnixStream::connect(path)?;
         stream.set_read_timeout(Some(Duration::from_secs(120)))?;
         stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-        Ok(Self { stream, next_id: 1 })
+        Ok(Self {
+            stream,
+            next_id: 1,
+            expected_wake: None,
+        })
+    }
+
+    pub fn bind_wake(&mut self, id: Option<&str>) {
+        self.expected_wake = id.map(str::to_owned);
+    }
+
+    pub fn wake_current(
+        &mut self,
+        token: &str,
+        game_id: u64,
+        wake_id: &str,
+    ) -> Result<bool, String> {
+        self.request(
+            "wake_current",
+            None,
+            json!({"token":token,"game_id":game_id}),
+            Some(wake_id.into()),
+        )
+        .map(|v| v == true)
     }
 
     pub fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value, String> {
-        let read_timeout = if name == "await_turn" {
+        if name == "await_turn" {
+            self.bind_wake(None);
+        }
+        self.request("tool", Some(name), arguments, self.expected_wake.clone())
+    }
+
+    fn request(
+        &mut self,
+        op: &str,
+        name: Option<&str>,
+        arguments: Value,
+        expected_wake: Option<String>,
+    ) -> Result<Value, String> {
+        let read_timeout = if op == "wake_current" {
+            Duration::from_secs(3)
+        } else if name == Some("await_turn") {
             // Server budget + skew so soft `idle` returns before the socket times out.
             Duration::from_secs(AWAIT_SERVER_BUDGET_SECS + 60)
         } else {
@@ -412,8 +483,9 @@ impl SocketClient {
         self.next_id = self.next_id.saturating_add(1);
         let req = RpcRequest {
             id,
-            op: "tool".into(),
-            name: Some(name.into()),
+            op: op.into(),
+            expected_wake,
+            name: name.map(str::to_owned),
             arguments,
         };
         let mut stream = &self.stream;
@@ -485,6 +557,7 @@ mod tests {
                 RpcRequest {
                     id: 1,
                     op: "tool".into(),
+                    expected_wake: None,
                     name: Some(tool.into()),
                     arguments: args.clone(),
                 },

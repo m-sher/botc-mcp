@@ -1,5 +1,6 @@
 //! OpenRouter's public chat catalog and authenticated text completions.
 
+use super::wake::STALE_WAKE;
 use clap::ValueEnum;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
@@ -10,6 +11,7 @@ const API: &str = "https://openrouter.ai/api/v1";
 
 fn client(timeout_secs: u64) -> Agent {
     Agent::config_builder()
+        .timeout_resolve(Some(Duration::from_secs(5)))
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .max_redirects(0)
@@ -139,16 +141,47 @@ pub fn chat(
     messages: &[Value],
     reasoning: Reasoning,
     on_delta: &mut OnDelta<'_>,
+    is_current: impl FnMut() -> Result<bool, String> + Send,
 ) -> Result<Value, String> {
-    complete(
-        &client(110),
-        API,
-        model,
-        api_key,
-        messages,
-        reasoning,
-        on_delta,
-    )
+    let agent = client(110);
+    while_current(&agent, is_current, || {
+        complete(&agent, API, model, api_key, messages, reasoning, on_delta)
+    })
+}
+
+// Each completion owns its HTTP agent. Shutdown interrupts even a silent response.
+fn while_current(
+    agent: &Agent,
+    mut is_current: impl FnMut() -> Result<bool, String> + Send,
+    request: impl FnOnce() -> Result<Value, String>,
+) -> Result<Value, String> {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    if !is_current()? {
+        return Err(STALE_WAKE.into());
+    }
+    std::thread::scope(|scope| {
+        let (done, wait) = mpsc::channel();
+        let cancel = agent.clone();
+        let watcher = scope.spawn(move || {
+            while let Err(RecvTimeoutError::Timeout) = wait.recv_timeout(Duration::from_millis(500))
+            {
+                match is_current() {
+                    Ok(true) => continue,
+                    result => {
+                        cancel.shutdown();
+                        return result;
+                    }
+                }
+            }
+            Ok(true)
+        });
+        let response = request();
+        let _ = done.send(());
+        if !watcher.join().map_err(|_| "Turn watcher stopped")?? {
+            return Err(STALE_WAKE.into());
+        }
+        response
+    })
 }
 
 fn complete(
@@ -238,6 +271,68 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn expiry_interrupts_silent_http_before_headers_and_mid_stream() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        for streaming in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let started = Arc::new(AtomicBool::new(false));
+            let flag = started.clone();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                let mut headers = BufReader::new(&socket);
+                let mut size = 0;
+                for line in headers.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                        size = n.parse().unwrap();
+                    }
+                }
+                headers.read_exact(&mut vec![0; size]).unwrap();
+                if streaming {
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n").unwrap();
+                }
+                flag.store(true, Ordering::SeqCst);
+                assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+            });
+            let agent = Agent::config_builder()
+                .proxy(None)
+                .timeout_global(Some(Duration::from_secs(6)))
+                .build()
+                .into();
+            let mut partial = String::new();
+            let result = while_current(
+                &agent,
+                || Ok(!started.load(Ordering::SeqCst)),
+                || {
+                    complete(
+                        &agent,
+                        &url,
+                        "provider/model",
+                        "test-key",
+                        &[],
+                        Reasoning::Auto,
+                        &mut |_, text| {
+                            partial.push_str(text);
+                            Ok(())
+                        },
+                    )
+                },
+            );
+            server.join().unwrap();
+            assert_eq!(result.unwrap_err(), STALE_WAKE);
+            assert_eq!(partial, if streaming { "partial" } else { "" });
+        }
+    }
 
     #[test]
     fn reasoning_presets_round_trip_and_use_one_control() {

@@ -165,6 +165,16 @@ and any reasoning the provider supplies. Providers that return a single response
 the whole action at once. Thinking starts collapsed into a line count. Press `h` or
 click the stream to toggle it independently for each agent.
 
+### Expired OpenRouter turns
+
+Each model request belongs to one scheduled turn. The runner refreshes the seat's
+state before each attempt and checks the turn every half second during inference.
+When the turn expires, the runner closes the HTTP connection and returns to
+`await_turn`. The debug log records `EXPIRED` with the seat and wake ID. The engine
+also checks that ID under the game lock before applying a tool call. The provider
+may still bill for work done before cancellation. Usage totals only include reports
+the runner receives.
+
 ## Turn order (scheduling)
 
 Trouble Brewing is strictly **sequential**. `plan_ticks` (`src/harness/scheduler.rs`) still
