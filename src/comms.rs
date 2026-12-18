@@ -3,7 +3,7 @@
 //! Policy: agent-to-agent communication is **public only**.
 //! Private messages are Storyteller → single seat (abilities, briefings).
 
-use crate::game::SeatId;
+use crate::game::{Phase, SeatId};
 use crate::roles::Team;
 use std::collections::HashMap;
 
@@ -66,7 +66,7 @@ pub enum PublicEvent {
 #[derive(Debug, Clone)]
 pub struct PublicLog {
     next_id: EventId,
-    events: Vec<(EventId, PublicEvent)>,
+    events: Vec<(EventId, PublicEvent, Option<Phase>)>,
 }
 
 impl Default for PublicLog {
@@ -80,18 +80,40 @@ impl Default for PublicLog {
 
 impl PublicLog {
     pub fn push(&mut self, event: PublicEvent) -> EventId {
+        self.append(event, None)
+    }
+
+    /// Keep the phase in internal event metadata for delayed results logging.
+    /// Public polling still exposes the original event payload.
+    pub fn push_in_phase(&mut self, event: PublicEvent, phase: &Phase) -> EventId {
+        self.append(event, Some(phase.clone()))
+    }
+
+    fn append(&mut self, event: PublicEvent, phase: Option<Phase>) -> EventId {
         let id = self.next_id;
         self.next_id += 1;
-        self.events.push((id, event));
+        self.events.push((id, event, phase));
         id
+    }
+
+    pub fn event_at(&self, id: EventId) -> Option<&PublicEvent> {
+        let index = usize::try_from(id.checked_sub(1)?).ok()?;
+        self.events.get(index).map(|(_, event, _)| event)
+    }
+
+    pub fn phase_at(&self, id: EventId) -> Option<&Phase> {
+        let index = usize::try_from(id.checked_sub(1)?).ok()?;
+        self.events
+            .get(index)
+            .and_then(|(_, _, phase)| phase.as_ref())
     }
 
     /// Events with id > cursor (cursor 0 = from start).
     pub fn since(&self, cursor: EventId) -> Vec<(EventId, &PublicEvent)> {
         self.events
             .iter()
-            .filter(|(id, _)| *id > cursor)
-            .map(|(id, e)| (*id, e))
+            .filter(|(id, _, _)| *id > cursor)
+            .map(|(id, e, _)| (*id, e))
             .collect()
     }
 }

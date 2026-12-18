@@ -161,7 +161,7 @@ line, schema field `v` (currently `1`). Survives quit; not under the deleted wor
 | `event` | When | Useful for |
 | --- | --- | --- |
 | `game_start` | After launch | Per-seat `model`, `true_character`, `team`, seed, host model |
-| `death` | Exec / night / day kill | Survival metrics (`cause`: `executed` \| `night` \| `day`) |
+| `death` | Exec / night / day kill | Survival metrics (`cause`: `executed` \| `night` \| `day`, event-time `phase`) |
 | `nomination` | Someone is put on the block | Social targeting later |
 | `game_end` | Engine `Ended` | `winner`, `reason`, per-seat `won` |
 | `game_abort` | Quit before end | Filter incomplete runs |

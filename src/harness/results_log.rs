@@ -247,8 +247,8 @@ fn backend_for_seat(agents: &[AgentConfig], seat: SeatId) -> String {
         .unwrap_or_else(|| "grok".to_string())
 }
 
-fn phase_fields(game: &Game) -> Value {
-    match &game.phase {
+fn phase_fields(phase: &Phase) -> Value {
+    match phase {
         Phase::Lobby => json!({ "kind": "lobby" }),
         Phase::FirstNight { .. } => json!({ "kind": "night", "night": 1 }),
         Phase::Night { night, .. } => json!({ "kind": "night", "night": night }),
@@ -263,6 +263,13 @@ fn phase_fields(game: &Game) -> Value {
             "reason": format!("{reason:?}"),
         }),
     }
+}
+
+fn event_phase_fields(game: &Game, id: u64) -> Value {
+    game.public_log
+        .phase_at(id)
+        .map(phase_fields)
+        .unwrap_or_else(|| json!({ "kind": "unknown" }))
 }
 
 /// `game_start` — full assignment for ranking join keys.
@@ -287,7 +294,7 @@ pub fn log_game_start(
             "display_name": "Storyteller",
         },
         "seats": seats_snapshot(game, agents),
-        "phase": phase_fields(game),
+        "phase": phase_fields(&game.phase),
     }));
 }
 
@@ -297,9 +304,9 @@ pub fn death_records_from_public(
     game_id: u64,
     game: &Game,
     agents: &[AgentConfig],
-    ev: &PublicEvent,
+    id: u64,
 ) -> Vec<Value> {
-    let phase = phase_fields(game);
+    let phase = event_phase_fields(game, id);
     let enrich = |seat: SeatId, cause: &str| -> Value {
         let s = game.seats.iter().find(|x| x.id == seat);
         json!({
@@ -315,17 +322,23 @@ pub fn death_records_from_public(
             "phase": phase,
         })
     };
-    match ev {
-        PublicEvent::Executed { seat } => vec![enrich(*seat, "executed")],
-        PublicEvent::DiedInNight { seats } => {
+    match game.public_log.event_at(id) {
+        Some(PublicEvent::DiedInNight { seats }) => {
             seats.iter().map(|seat| enrich(*seat, "night")).collect()
         }
-        // PlayerDied also fires after Executed — skip duplicates by only logging
-        // PlayerDied when it is not immediately an execution companion. Callers
-        // pass events in order; we log PlayerDied as `day` only if the seat is
-        // already dead and this isn't pure noise. Safer: log PlayerDied as
-        // "day" and let consumers de-dupe exec+PlayerDied pairs by seat+time.
-        PublicEvent::PlayerDied { seat } => vec![enrich(*seat, "day")],
+        // Executed alone may represent executing an already-dead player.
+        // Only PlayerDied represents a new death. Look up the preceding event
+        // even if it was consumed by an earlier poll.
+        Some(PublicEvent::PlayerDied { seat }) => {
+            let cause = if matches!(game.public_log.event_at(id - 1),
+                Some(PublicEvent::Executed { seat: executed }) if executed == seat)
+            {
+                "executed"
+            } else {
+                "day"
+            };
+            vec![enrich(*seat, cause)]
+        }
         _ => vec![],
     }
 }
@@ -336,9 +349,9 @@ pub fn log_nomination_if_any(
     game_id: u64,
     game: &Game,
     agents: &[AgentConfig],
-    ev: &PublicEvent,
+    id: u64,
 ) {
-    let PublicEvent::Nominated { by, target } = ev else {
+    let Some(PublicEvent::Nominated { by, target }) = game.public_log.event_at(id) else {
         return;
     };
     emit(json!({
@@ -355,7 +368,7 @@ pub fn log_nomination_if_any(
             .and_then(|s| s.true_character).map(|c| format!("{:?}", c.team())),
         "target_team": game.seats.iter().find(|s| s.id == *target)
             .and_then(|s| s.true_character).map(|c| format!("{:?}", c.team())),
-        "phase": phase_fields(game),
+        "phase": event_phase_fields(game, id),
     }));
 }
 
@@ -410,7 +423,7 @@ pub fn log_game_end(
         "host": { "model": host_model(agents), "backend": host_backend(agents) },
         "seats": seats,
         "usage": usage_snapshot_json(usage),
-        "phase": phase_fields(game),
+        "phase": phase_fields(&game.phase),
     }));
 }
 
@@ -425,7 +438,7 @@ pub fn log_game_abort(
 ) {
     let seats = game.map(|g| seats_snapshot(g, agents)).unwrap_or_default();
     let phase = game
-        .map(phase_fields)
+        .map(|g| phase_fields(&g.phase))
         .unwrap_or(json!({ "kind": "unknown" }));
     emit(json!({
         "event": "game_abort",
@@ -441,8 +454,7 @@ pub fn log_game_abort(
 
 /// Process new public-log events since `cursor` (exclusive); returns new cursor.
 ///
-/// Emits `death` / `nomination` records. Skips `PlayerDied` when the previous
-/// event in this batch was `Executed` for the same seat (engine emits both).
+/// Emits `death` / `nomination` records. Logs actual deaths once, with event-time phase.
 pub fn drain_public_events(
     run_id: &str,
     game_id: u64,
@@ -452,33 +464,18 @@ pub fn drain_public_events(
 ) -> u64 {
     let events = game.public_log.since(cursor);
     let mut last = cursor;
-    let mut prev_executed: Option<u8> = None;
     for (id, ev) in events {
         last = id;
         match ev {
-            PublicEvent::Executed { seat } => {
-                for rec in death_records_from_public(run_id, game_id, game, agents, ev) {
-                    emit(rec);
-                }
-                prev_executed = Some(seat.0);
-            }
-            PublicEvent::PlayerDied { seat } if prev_executed == Some(seat.0) => {
-                // Duplicate of Executed — skip.
-                prev_executed = None;
-            }
             PublicEvent::PlayerDied { .. } | PublicEvent::DiedInNight { .. } => {
-                for rec in death_records_from_public(run_id, game_id, game, agents, ev) {
+                for rec in death_records_from_public(run_id, game_id, game, agents, id) {
                     emit(rec);
                 }
-                prev_executed = None;
             }
             PublicEvent::Nominated { .. } => {
-                log_nomination_if_any(run_id, game_id, game, agents, ev);
-                prev_executed = None;
+                log_nomination_if_any(run_id, game_id, game, agents, id);
             }
-            _ => {
-                prev_executed = None;
-            }
+            _ => {}
         }
     }
     last
@@ -553,8 +550,8 @@ mod tests {
     }
 
     #[test]
-    fn death_records_tag_executed() {
-        let game = five_seat_game();
+    fn death_records_tag_executed_and_use_day_at_event_time() {
+        let mut game = five_seat_game();
         let agents = vec![AgentConfig {
             role: AgentRole::Player { seat: SeatId(4) },
             display_name: "P4".into(),
@@ -563,30 +560,44 @@ mod tests {
             model: "imp-model".into(),
             backend: Backend::Grok,
         }];
-        let recs = death_records_from_public(
-            "run",
-            1,
-            &game,
-            &agents,
-            &PublicEvent::Executed { seat: SeatId(4) },
-        );
+        game.phase = Phase::Day {
+            day: 2,
+            stage: crate::game::DayStage::Nominations,
+        };
+        crate::game::day::resolve_execution(&mut game, SeatId(4));
+        assert!(matches!(game.phase, Phase::Ended { .. }));
+        let recs: Vec<_> = game
+            .public_log
+            .since(0)
+            .iter()
+            .flat_map(|(id, _)| death_records_from_public("run", 1, &game, &agents, *id))
+            .collect();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0]["event"], "death");
         assert_eq!(recs[0]["cause"], "executed");
         assert_eq!(recs[0]["seat"], 4);
         assert_eq!(recs[0]["model"], "imp-model");
+        assert_eq!(recs[0]["phase"]["kind"], "day");
+        assert_eq!(recs[0]["phase"]["day"], 2);
     }
 
     #[test]
     fn drain_dedupes_executed_player_died_pair() {
         let mut game = five_seat_game();
-        game.public_log
-            .push(PublicEvent::Executed { seat: SeatId(2) });
-        game.public_log
-            .push(PublicEvent::PlayerDied { seat: SeatId(2) });
-        game.public_log.push(PublicEvent::DiedInNight {
-            seats: vec![SeatId(3)],
-        });
+        game.phase = Phase::Day {
+            day: 1,
+            stage: crate::game::DayStage::Nominations,
+        };
+        crate::game::day::resolve_execution(&mut game, SeatId(2));
+        // Executing a dead seat is still public, but is not a second death.
+        crate::game::day::resolve_execution(&mut game, SeatId(2));
+        game.phase = Phase::Night {
+            night: 2,
+            cursor: 0,
+        };
+        game.seats[3].alive = false;
+        game.deaths_tonight.push(SeatId(3));
+        crate::game::night::dawn(&mut game);
         let agents = vec![
             AgentConfig {
                 role: AgentRole::Player { seat: SeatId(2) },
@@ -609,18 +620,18 @@ mod tests {
         // and that death_records shapes are correct (emit is a no-op until init).
         let end = drain_public_events("run", 1, &game, &agents, 0);
         assert!(end >= 3);
-        // Direct shape checks for night death.
-        let night = death_records_from_public(
-            "run",
-            1,
-            &game,
-            &agents,
-            &PublicEvent::DiedInNight {
-                seats: vec![SeatId(3)],
-            },
-        );
-        assert_eq!(night[0]["cause"], "night");
-        assert_eq!(night[0]["model"], "m3");
+        let records: Vec<_> = game
+            .public_log
+            .since(0)
+            .iter()
+            .flat_map(|(id, _)| death_records_from_public("run", 1, &game, &agents, *id))
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["cause"], "executed");
+        assert_eq!(records[0]["phase"]["day"], 1);
+        assert_eq!(records[1]["cause"], "night");
+        assert_eq!(records[1]["model"], "m3");
+        assert_eq!(records[1]["phase"], json!({"kind": "night", "night": 2}));
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub fn end_game(game: &mut Game, winner: Winner, reason: EndReason) {
     if game.winner.is_some() || matches!(game.phase, Phase::Ended { .. }) {
         return;
     }
+    game.announce_night_deaths(false);
     game.winner = Some(winner);
     game.phase = Phase::Ended { winner, reason };
     game.pending_night = None;

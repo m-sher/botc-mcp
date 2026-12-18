@@ -787,26 +787,7 @@ enum StepOutcome {
 pub fn dawn(game: &mut Game) {
     crate::game::ability::protect::clear_monk_protection(game);
 
-    let deaths = game.deaths_tonight.clone();
-    if deaths.is_empty() {
-        game.st_announce("Dawn. Nobody died.");
-        game.public_log
-            .push(PublicEvent::DiedInNight { seats: vec![] });
-    } else {
-        let names: Vec<String> = deaths
-            .iter()
-            .filter_map(|id| {
-                game.seats
-                    .iter()
-                    .find(|s| s.id == *id)
-                    .map(|s| s.display_name.clone())
-            })
-            .collect();
-        game.st_announce(format!("Dawn. Died in the night: {}.", names.join(", ")));
-        game.public_log
-            .push(PublicEvent::DiedInNight { seats: deaths });
-    }
-    game.deaths_tonight.clear();
+    game.announce_night_deaths(true);
     // Unused host lies do not carry into the next day/night.
     game.host_lie_queue.clear();
 

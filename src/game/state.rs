@@ -221,10 +221,8 @@ impl Game {
     /// of truth for ability resolution, win checks, host views, and scheduling —
     /// only player-facing roster DTOs are masked with this.
     ///
-    /// The mask applies **only while a night is in progress**: if a night kill ends
-    /// the game (`Phase::Ended`) — where `dawn()` is skipped and `deaths_tonight` is
-    /// never cleared — or once the day begins, the true state is shown so the
-    /// deciding death is not hidden on the final revealed board.
+    /// The mask applies **only while a night is in progress**. Night deaths are
+    /// announced at dawn or when a night kill ends the game.
     pub fn seat_publicly_alive(&self, seat: &Seat) -> bool {
         seat.alive
             || (matches!(self.phase, Phase::FirstNight { .. } | Phase::Night { .. })
@@ -242,6 +240,28 @@ impl Game {
                 ghost_vote_available: s.ghost_vote_available,
             })
             .collect()
+    }
+
+    /// Publish unannounced night deaths while the phase still identifies the night.
+    /// At dawn, an empty list is also announced. Terminal wins only flush actual deaths.
+    pub(crate) fn announce_night_deaths(&mut self, dawn: bool) {
+        let deaths = std::mem::take(&mut self.deaths_tonight);
+        if dawn {
+            if deaths.is_empty() {
+                self.st_announce("Dawn. Nobody died.");
+            } else {
+                let names: Vec<String> = deaths
+                    .iter()
+                    .filter_map(|id| self.seats.iter().find(|s| s.id == *id))
+                    .map(|seat| seat.display_name.clone())
+                    .collect();
+                self.st_announce(format!("Dawn. Died in the night: {}.", names.join(", ")));
+            }
+        }
+        if dawn || !deaths.is_empty() {
+            self.public_log
+                .push_in_phase(PublicEvent::DiedInNight { seats: deaths }, &self.phase);
+        }
     }
 
     /// Public speech. Optional `to` addresses another seat **publicly** (still on the

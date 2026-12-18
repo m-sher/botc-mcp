@@ -5,6 +5,7 @@
 
 mod common;
 
+use botc_mcp::comms::PublicEvent;
 use botc_mcp::game::{Game, NightActionPayload, Phase, RoleAssignment, SeatId, StartOpts, Winner};
 use botc_mcp::roles::Character;
 use botc_mcp::tools::{
@@ -144,7 +145,7 @@ fn public_alive_mask_distinguishes_night_vs_day_death() {
     );
 
     // Phase gate: outside a night (game ended) the true state shows even if a
-    // stale entry lingers in deaths_tonight (game-ending kill never clears it).
+    // stale entry lingers in deaths_tonight.
     g.deaths_tonight.push(SeatId(2));
     g.phase = Phase::Ended {
         winner: Winner::Evil,
@@ -158,10 +159,8 @@ fn public_alive_mask_distinguishes_night_vs_day_death() {
 
 #[test]
 fn game_ending_night_kill_does_not_hide_the_deciding_death() {
-    // Regression: when a night kill ENDS the game, `dawn()` is skipped so
-    // `deaths_tonight` is never cleared. The public roster must STILL show the
-    // deciding victim dead (the whole board is revealed at game end) — the mask
-    // only applies while a night is actually in progress.
+    // Regression: a night kill ending the game skips dawn, so the terminal
+    // path must announce the deciding death and clear the pending marker.
     let lobby = Game::create(five_names(), 5).unwrap();
     let host = lobby.host_token.clone();
     let tokens = lobby.player_tokens.clone();
@@ -210,12 +209,28 @@ fn game_ending_night_kill_does_not_hide_the_deciding_death() {
         g.phase
     );
     assert!(!g.seats[3].alive, "victim truly dead");
-    // The lifecycle gap remains (deaths_tonight not cleared on a game-ending kill)...
     assert!(
-        g.deaths_tonight.contains(&SeatId(3)),
-        "deaths_tonight still holds the victim after a game-ending kill"
+        g.deaths_tonight.is_empty(),
+        "terminal game must flush pending night deaths"
     );
-    // ...but the phase gate means the public view is NOT over-hidden at game end.
+    let events = g.public_log.since(0);
+    let deaths: Vec<_> = events
+        .iter()
+        .filter(|(_, ev)| {
+            matches!(ev,
+                PublicEvent::DiedInNight { seats } if seats.contains(&SeatId(3))
+            )
+        })
+        .collect();
+    assert_eq!(deaths.len(), 1);
+    let death_id = deaths[0].0;
+    assert!(matches!(
+        g.public_log.phase_at(death_id),
+        Some(Phase::Night { night: 2, .. })
+    ));
+    assert!(events
+        .iter()
+        .any(|(id, ev)| *id > death_id && matches!(ev, PublicEvent::GameEnded { .. })));
     assert!(
         !g.seat_publicly_alive(&g.seats[3]),
         "the deciding death must be public once the game is Ended"

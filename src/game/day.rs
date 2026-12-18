@@ -116,7 +116,8 @@ fn commit_nomination_public(game: &mut Game, by: SeatId, target: SeatId) {
     if !game.day_nominees.contains(&target) {
         game.day_nominees.push(target);
     }
-    game.public_log.push(PublicEvent::Nominated { by, target });
+    game.public_log
+        .push_in_phase(PublicEvent::Nominated { by, target }, &game.phase);
 }
 
 /// Open the vote window and try the nominator's automatic yes.
@@ -593,7 +594,8 @@ pub fn resolve_execution(game: &mut Game, seat: SeatId) {
     let Some(s) = game.seats.iter_mut().find(|s| s.id == seat) else {
         return;
     };
-    game.public_log.push(PublicEvent::Executed { seat });
+    game.public_log
+        .push_in_phase(PublicEvent::Executed { seat }, &game.phase);
     // Executing a player who already died neither kills them nor triggers death abilities.
     if !s.alive {
         return;
@@ -604,7 +606,8 @@ pub fn resolve_execution(game: &mut Game, seat: SeatId) {
     s.ghost_vote_available = true;
     game.executed_today = Some(seat);
     // Also surface as immediate day death for consumers that listen for PlayerDied.
-    game.public_log.push(PublicEvent::PlayerDied { seat });
+    game.public_log
+        .push_in_phase(PublicEvent::PlayerDied { seat }, &game.phase);
 
     // Poison ends when the Poisoner dies (any path).
     if true_char == Some(Character::Poisoner) {
@@ -701,7 +704,7 @@ fn apply_slayer_kill(game: &mut Game, target: SeatId, was_true_imp: bool) -> Res
         s.ghost_vote_available = true;
     }
     game.public_log
-        .push(PublicEvent::PlayerDied { seat: target });
+        .push_in_phase(PublicEvent::PlayerDied { seat: target }, &game.phase);
     game.st_announce(format!("Seat {} dies.", target.0));
     if was_true_imp {
         apply_demon_death(game, target, alive_before);
