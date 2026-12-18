@@ -30,7 +30,7 @@ fn scripted_openrouter_table_plays_through_the_socket_to_a_win() {
     .unwrap();
     let store = mcp_server::new_shared_store();
     let id = store.lock().unwrap().insert(game);
-    let wake = Arc::new(WakeCoordinator::new());
+    let wake = Arc::new(WakeCoordinator::with_morning_guesses());
     wake.set_game_id(id.0);
     let path = std::env::temp_dir().join(format!("botc-or-{}.sock", uuid::Uuid::new_v4()));
     let server = SocketServer::start_with_log(
@@ -69,7 +69,7 @@ fn scripted_openrouter_table_plays_through_the_socket_to_a_win() {
             let mut turns = 0;
             let mut nominated = false;
             let mut opened = false;
-            let mut complete = |wake_id: &str, messages: &[Value], _: &mut dyn Write| {
+            let mut complete = |wake_id: &str, messages: &[Value], out: &mut dyn Write| {
                 assert!(probe.wake_current(token.as_str(), id.0, wake_id).unwrap());
                 assert!(!probe.wake_current("invalid", id.0, wake_id).unwrap());
                 assert!(!probe.wake_current(token.as_str(), id.0, "old-wake").unwrap());
@@ -98,6 +98,11 @@ fn scripted_openrouter_table_plays_through_the_socket_to_a_win() {
                         ("open_nominations", json!({}))
                     }
                     "host_end_day" => ("end_nominations", json!({})),
+                    "morning_guesses" => {
+                        assert!(!host);
+                        writeln!(out, "PRIVATE_SUBMISSION").unwrap();
+                        ("submit_role_guesses", json!({"day":1,"roles":["Mayor","Imp","Monk","Soldier","Virgin"]}))
+                    },
                     "discuss" => ("say", json!({"text":"Pass."})),
                     "nominate" if i == 0 && !nominated => {
                         nominated = true;
@@ -114,6 +119,7 @@ fn scripted_openrouter_table_plays_through_the_socket_to_a_win() {
             let result = game_loop(host, &kickoff, &mut call, &mut complete, &mut output);
             send.send(result).unwrap();
             assert!(turns > 0);
+            assert!(!String::from_utf8_lossy(&output).contains("PRIVATE_SUBMISSION"));
             assert_eq!(String::from_utf8(output).unwrap().matches("\"type\":\"usage\"").count(), turns);
         }));
     }

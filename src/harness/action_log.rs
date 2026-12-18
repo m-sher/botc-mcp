@@ -44,7 +44,7 @@ pub struct ActionEntry {
     pub kind: ActionKind,
     pub ok: bool,
     pub error: Option<String>,
-    /// Full argument JSON (token redacted, char-capped) for expanded display.
+    /// Display arguments omit private submissions and redact credentials.
     pub args: String,
     /// Result preview on success (char-capped) for expanded display.
     pub result: Option<String>,
@@ -111,8 +111,7 @@ impl ActionLog {
         self.inner.lock().unwrap().labels = labels;
     }
 
-    /// Record one dispatched RPC. `token` is the raw token string from the args;
-    /// `result` is a preview of the successful result value (None on error).
+    /// Record one dispatched RPC using the raw token to identify its actor.
     pub fn record_rpc(
         &self,
         token: Option<&str>,
@@ -133,8 +132,13 @@ impl ActionLog {
             });
         g.seq += 1;
         let seq = g.seq;
+        let args = if tool == "submit_role_guesses" {
+            &Value::Null
+        } else {
+            args
+        };
+        let result = if tool == "await_turn" { None } else { result };
         let args_display = args_for_display(args);
-        // Verbose trace: actor, tool, full args, and outcome (for post-mortem debugging).
         crate::dlog!(
             "RPC #{seq} {} {tool} args={} -> {}",
             actor.name,
@@ -276,6 +280,28 @@ pub fn summarize(tool: &str, args: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn calls_hide_private_guesses_and_recalled_prompts() {
+        let log = ActionLog::default();
+        log.record_rpc(
+            None,
+            "submit_role_guesses",
+            &serde_json::json!({"roles":["Mayor"]}),
+            true,
+            None,
+            None,
+        );
+        log.record_rpc(
+            None,
+            "await_turn",
+            &Value::Null,
+            true,
+            None,
+            Some("P0=Mayor".into()),
+        );
+        assert!(!format!("{:?}", log.recent(2)).contains("Mayor"));
+    }
 
     #[test]
     fn classifies_game_vs_info() {

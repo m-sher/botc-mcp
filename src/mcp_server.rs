@@ -164,6 +164,7 @@ const TOOL_NAMES: &[&str] = &[
     "skip_night_action",
     "host_decide",
     "host_queue_lie",
+    "submit_role_guesses",
     "await_turn",
 ];
 
@@ -222,6 +223,20 @@ fn tool_schema(name: &str) -> Value {
             "type": "object",
             "properties": { "game_id": game_id, "token": token },
             "required": ["game_id"],
+        }),
+        "submit_role_guesses" => json!({
+            "type": "object",
+            "properties": {
+                "game_id": game_id,
+                "token": token,
+                "day": { "type": "integer", "description": "Day number in your morning wake." },
+                "roles": {
+                    "type": "array",
+                    "description": "One guessed character name per seat, starting at P0 and including dead players.",
+                    "items": { "type": "string" }
+                }
+            },
+            "required": ["game_id", "day", "roles"]
         }),
         "await_turn" => json!({
             "type": "object",
@@ -376,6 +391,7 @@ fn tool_description(name: &str) -> &'static str {
         "skip_night_action" => "Host: default pending wake OR pending host decision (random/default fallback)",
         "host_decide" => "Host: resolve ST decision (mayor_redirect, starpass_pick, night_info)",
         "host_queue_lie" => "Host: enqueue free-text false info for next disabled info result",
+        "submit_role_guesses" => "Privately submit one character per seat in order from P0 during your morning wake.",
         "await_turn" => "Long-poll until it is your turn; returns wake prompt, soft idle (re-call), or game_over. On tool timeout, call again — wakes are durable.",
         _ => "botc-mcp tool",
     }
@@ -461,6 +477,7 @@ fn invoke_tool(store: &mut GameStore, name: &str, args: Value) -> Result<Value, 
         "skip_night_action" => tool_skip_night_action(store, args),
         "host_decide" => tool_host_decide(store, args),
         "host_queue_lie" => tool_host_queue_lie(store, args),
+        "submit_role_guesses" => Err(invalid_params("Morning guesses require a harness wake.")),
         // Harness socket intercepts await_turn for real long-poll; stdio MCP has no
         // wake coordinator, so return a soft error the model can understand.
         "await_turn" => Ok(json!({

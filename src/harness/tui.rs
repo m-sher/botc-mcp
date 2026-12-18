@@ -28,7 +28,7 @@ use crate::harness::agents::{
     load_claude_models, resolve_agent_mcp_bin_for_display, AgentConfig, AgentPool, AgentRole,
     Backend, HarnessConfig, LineKind, LogLine,
 };
-use crate::harness::scheduler::{plan_ticks, SchedTarget};
+use crate::harness::scheduler::SchedTarget;
 use crate::harness::socket::SocketServer;
 use crate::harness::wake::{WakeActor, WakeCoordinator};
 use crate::mcp_server::{self, SharedStore};
@@ -196,7 +196,7 @@ struct App {
     hit_feed: Rect,
     /// seq of the feed entry rendered on each visible feed row (for click-expand).
     feed_rows: Vec<Option<u64>>,
-    /// Feed entries (by seq) whose full args/result are expanded.
+    /// Feed entries expanded to show redacted arguments and result previews.
     feed_expanded: HashSet<u64>,
     /// Central feed of every agent tool RPC (shared with the socket server).
     action_log: Arc<ActionLog>,
@@ -289,7 +289,7 @@ impl App {
             selected_agent: 0,
             status,
             store: mcp_server::new_shared_store(),
-            wake: Arc::new(WakeCoordinator::new()),
+            wake: Arc::new(WakeCoordinator::with_morning_guesses()),
             game_id: None,
             host_token: None,
             player_names: Vec::new(),
@@ -1094,7 +1094,7 @@ impl App {
         };
 
         // Fresh coordinator per game so waiters/rotation don't leak across launches.
-        self.wake = Arc::new(WakeCoordinator::new());
+        self.wake = Arc::new(WakeCoordinator::with_morning_guesses());
         match SocketServer::start_with_log(
             Arc::clone(&self.store),
             Arc::clone(&self.wake),
@@ -1342,7 +1342,7 @@ impl App {
             let Some(g) = st.get(GameId(gid)) else {
                 return;
             };
-            let plan = plan_ticks(g, self.wake.rotation(), self.wake.stall());
+            let plan = self.wake.plan(g);
             let plan_dbg: Vec<String> = plan.iter().map(target_label).collect();
             let state_dbg = format!(
                 "phase={:?} pending_host={:?} pending_night={:?} nom={:?} dir_wake={:?} waiting={:?} rot={} stall={}",
@@ -1447,13 +1447,26 @@ impl App {
         if self.results_terminal_logged {
             return spans;
         }
-        let turn = self.game_id.and_then(|id| {
-            let st = self.store.lock().ok()?;
-            plan_ticks(st.get(GameId(id))?, self.wake.rotation(), self.wake.stall())
-                .into_iter()
-                .next()
-        });
-        if let Some(target) = turn {
+        let plan = self
+            .game_id
+            .and_then(|id| {
+                let st = self.store.lock().ok()?;
+                Some(self.wake.plan(st.get(GameId(id))?))
+            })
+            .unwrap_or_default();
+        if let Some(SchedTarget::Player {
+            task: super::scheduler::PlayerTask::Morning { count, .. },
+            ..
+        }) = plan.first()
+        {
+            spans.push(Span::styled(
+                format!(
+                    "   Private role guesses   {}/{count} submitted",
+                    count - plan.len()
+                ),
+                Style::default().fg(ui::ACCENT).bold(),
+            ));
+        } else if let Some(target) = plan.into_iter().next() {
             let actor = target_label(&target);
             spans.push(Span::styled(
                 format!("   {actor}  {}", table::task_label(&target)),

@@ -237,6 +237,7 @@ fn action(content: &str) -> Result<Value, String> {
 
 fn completes_wake(kind: &str, tool: &str) -> bool {
     match kind {
+        "morning_guesses" => tool == "submit_role_guesses",
         "night_action" => tool == "night_action",
         "discuss" | "nominate" => matches!(tool, "say" | "nominate"),
         "vote" => matches!(tool, "vote" | "pass_vote"),
@@ -350,7 +351,13 @@ fn game_loop(
                 output,
                 json!({"type":"status", "text":format!("Requesting action · {kind}")}),
             )?;
-            let response = match complete(wake_id, &messages, output) {
+            let mut sink = std::io::sink();
+            let stream: &mut dyn Write = if kind == "morning_guesses" {
+                &mut sink
+            } else {
+                output
+            };
+            let response = match complete(wake_id, &messages, stream) {
                 Err(error) if error == STALE_WAKE => {
                     expired = true;
                     break;

@@ -6,6 +6,8 @@
 //! `game_over`. A retry redelivers a wake while it remains current.
 //! Completion, offer expiry or a changed plan can retire it.
 
+mod morning;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -81,6 +83,7 @@ pub(crate) struct TurnCheck<'a> {
 }
 
 struct Inner {
+    morning: Option<morning::Morning>,
     game_id: Option<u64>,
     rotation: usize,
     stall: usize,
@@ -118,6 +121,7 @@ impl WakeCoordinator {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
+                morning: None,
                 game_id: None,
                 rotation: 0,
                 stall: 0,
@@ -137,6 +141,9 @@ impl WakeCoordinator {
     pub fn set_game_id(&self, game_id: u64) {
         let mut g = self.inner.lock().unwrap();
         g.game_id = Some(game_id);
+        if let Some(morning) = &mut g.morning {
+            *morning = Default::default();
+        }
         g.rotation = 0;
         g.stall = 0;
         g.wait_sig = None;
@@ -180,6 +187,10 @@ impl WakeCoordinator {
     /// Wake all long-pollers (e.g. after external state change).
     pub fn notify_all(&self) {
         self.cv.notify_all();
+    }
+
+    pub(crate) fn plan(&self, game: &Game) -> Vec<SchedTarget> {
+        live_plan(game, &self.inner.lock().unwrap())
     }
 
     pub fn rotation(&self) -> usize {
@@ -303,6 +314,13 @@ impl WakeCoordinator {
             if current.is_none_or(|env| env.wake_id != expected) {
                 return Err(STALE_WAKE.into());
             }
+        }
+        if matches!(
+            tool,
+            "say" | "nominate" | "day_action" | "st_announce" | "open_nominations"
+        ) && game.is_some_and(|game| g.morning.as_ref().and_then(|m| m.plan(game)).is_some())
+        {
+            return Err("Wait for the private morning round to finish.".into());
         }
         let completed = current
             .filter(|env| tool_completes_wake(tool, &env.target))
@@ -487,11 +505,16 @@ fn try_deliver(
 
     loop {
         let now = Instant::now();
+        if let Some(morning) = &mut guard.morning {
+            morning.start(game, now);
+        }
         sync_wait(game, guard, now);
+        let morning = guard.morning.as_ref().and_then(|m| m.plan(game));
 
         // Keep timing continuous for the same engine wait, regardless of
         // how often an agent polls for its already delivered wake.
-        if guard.wait_sig.is_some()
+        if morning.is_none()
+            && guard.wait_sig.is_some()
             && guard
                 .last_stall_bump
                 .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(STALL_BUMP_SECS))
@@ -510,7 +533,7 @@ fn try_deliver(
             }
         }
 
-        let plan = plan_ticks(game, guard.rotation, guard.stall);
+        let plan = morning.unwrap_or_else(|| plan_ticks(game, guard.rotation, guard.stall));
         let sig = &guard.wait_sig;
         guard
             .outstanding
@@ -544,7 +567,11 @@ fn try_deliver(
             let next = guard.next_seq.entry(actor).or_insert(1);
             let seq = *next;
             *next = next.saturating_add(1);
-            let prompt_text = render_prompt(display_name, game.id.0, &target, &summary, &host_hint);
+            let mut prompt_text =
+                render_prompt(display_name, game.id.0, &target, &summary, &host_hint);
+            if let Some(morning) = &guard.morning {
+                morning.recall(actor, &mut prompt_text);
+            }
             let kind = kind_of(&target);
             let env = WakeEnvelope {
                 seq,
@@ -576,9 +603,16 @@ fn current_wake<'a>(game: &Game, guard: &'a Inner, actor: WakeActor) -> Option<&
     let env = guard.outstanding.get(&actor)?;
     (!guard.stopped
         && guard.stage_key == stage_key_of(game)
-        && env.wait_sig == wait_signature(game, guard.rotation)
+        && env.wait_sig == scheduled_wait(game, guard)
         && plan_still_contains(&live_plan(game, guard), env))
     .then_some(env)
+}
+
+fn scheduled_wait(game: &Game, guard: &Inner) -> Option<String> {
+    if guard.morning.as_ref().and_then(|m| m.plan(game)).is_some() {
+        return Some("morning".into());
+    }
+    wait_signature(game, guard.rotation)
 }
 
 /// Refresh stage and wait tracking without advancing the wall clock.
@@ -593,7 +627,7 @@ fn sync_wait(game: &Game, guard: &mut Inner, now: Instant) {
         guard.outstanding.clear();
     }
 
-    let sig = wait_signature(game, guard.rotation);
+    let sig = scheduled_wait(game, guard);
     if sig != guard.wait_sig {
         if sig.as_deref().is_some_and(|s| s.starts_with("noms_idle:")) {
             guard.rotation = 0;
@@ -608,6 +642,9 @@ fn sync_wait(game: &Game, guard: &mut Inner, now: Instant) {
 /// The current plan may have changed before the next poll updates the
 /// coordinator. Stale rotation/stall must never authorize a new host action.
 fn live_plan(game: &Game, guard: &Inner) -> Vec<SchedTarget> {
+    if let Some(plan) = guard.morning.as_ref().and_then(|m| m.plan(game)) {
+        return plan;
+    }
     let same_stage = stage_key_of(game) == guard.stage_key;
     let rotation = if same_stage { guard.rotation } else { 0 };
     let sig = wait_signature(game, rotation);
@@ -668,6 +705,10 @@ fn plan_still_contains(plan: &[SchedTarget], env: &WakeEnvelope) -> bool {
 
 fn kind_of(t: &SchedTarget) -> String {
     match t {
+        SchedTarget::Player {
+            task: PlayerTask::Morning { .. },
+            ..
+        } => "morning_guesses".into(),
         SchedTarget::Host(HostTask::StartGame) => "host_start_game".into(),
         SchedTarget::Host(HostTask::ResolveDecision { .. }) => "host_decide".into(),
         SchedTarget::Host(HostTask::AdvanceNight) => "host_advance_night".into(),
@@ -724,6 +765,10 @@ fn wake_json(env: &WakeEnvelope, public_summary: &str) -> Value {
 
 fn tool_completes_wake(tool: &str, target: &SchedTarget) -> bool {
     match target {
+        SchedTarget::Player {
+            task: PlayerTask::Morning { .. },
+            ..
+        } => tool == "submit_role_guesses",
         SchedTarget::Player {
             task: PlayerTask::NightWake { .. },
             ..
@@ -929,6 +974,125 @@ mod tests {
 
     fn poll(store: &SharedStore, coord: &WakeCoordinator, actor: WakeActor) -> Value {
         coord.await_turn(store, actor, &actor.label(), Duration::ZERO)
+    }
+
+    #[test]
+    fn morning_waits_for_every_seat_and_keeps_each_guess_private() {
+        let (store, gid, _) = day_store(crate::game::DayStage::Discussion);
+        let coord = WakeCoordinator::with_morning_guesses();
+        coord.set_game_id(gid);
+        let player = |i| WakeActor::Player(SeatId(i));
+        {
+            let mut st = store.lock().unwrap();
+            let game = st.get_mut(GameId(gid)).unwrap();
+            game.seats[4].alive = false;
+            game.public_log
+                .push(crate::comms::PublicEvent::DiedInNight {
+                    seats: vec![SeatId(4)],
+                });
+        }
+        assert_eq!(poll(&store, &coord, WakeActor::Host)["status"], "idle");
+        for i in 0..5 {
+            let wake = poll(&store, &coord, player(i));
+            assert_eq!(wake["kind"], "morning_guesses");
+            assert!(wake["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("Died in the night: P4"));
+            assert!(!wake.to_string().contains("P0=Mayor"));
+            assert_eq!(wake, poll(&store, &coord, player(i)));
+        }
+        let submit = |actor, args: Value| {
+            let st = store.lock().unwrap();
+            coord.submit_guesses(st.get(GameId(gid)).unwrap(), actor, None, &args)
+        };
+        let guesses = json!({"day":1,"roles":["Mayor","Monk","Baron","Imp","Chef"]});
+        assert!(submit(WakeActor::Host, guesses.clone()).is_err());
+        assert!(submit(player(0), json!({"day":1,"roles":["Imp"]})).is_err());
+        assert!(submit(
+            player(0),
+            json!({"day":1,"roles":["unknown","Monk","Baron","Imp","Chef"]})
+        )
+        .is_err());
+        submit(player(0), guesses.clone()).unwrap();
+        assert!(submit(player(0), guesses.clone()).is_err());
+        for i in 1..5 {
+            assert_eq!(poll(&store, &coord, player(0))["status"], "idle");
+            submit(
+                player(i),
+                json!({"day":1,"roles":["Imp","Mayor","Monk","Chef","Spy"]}),
+            )
+            .unwrap();
+        }
+        let first = poll(&store, &coord, player(0));
+        assert_eq!(first["kind"], "discuss");
+        assert!(first["prompt"].as_str().unwrap().contains("P0=Mayor"));
+        assert!(!first["public_summary"]
+            .as_str()
+            .unwrap()
+            .contains("P0=Mayor"));
+        coord.note_tool_success(&store, player(0), "say");
+        let second = poll(&store, &coord, player(1));
+        assert!(second["prompt"].as_str().unwrap().contains("P0=Imp"));
+        assert!(!second.to_string().contains("P0=Mayor"));
+        store.lock().unwrap().get_mut(GameId(gid)).unwrap().phase = Phase::Day {
+            day: 2,
+            stage: crate::game::DayStage::Discussion,
+        };
+        let next = poll(&store, &coord, player(0));
+        assert_eq!(next["kind"], "morning_guesses");
+        assert!(next["prompt"].as_str().unwrap().contains("P0=Mayor"));
+        assert!(submit(player(0), guesses).is_err());
+        coord.set_game_id(gid);
+        assert!(!poll(&store, &coord, player(0))
+            .to_string()
+            .contains("P0=Mayor"));
+    }
+
+    #[test]
+    fn morning_timeout_retires_guesses_without_skipping_first_speaker() {
+        let (store, gid, _) = day_store(crate::game::DayStage::Discussion);
+        let coord = WakeCoordinator::with_morning_guesses();
+        coord.set_game_id(gid);
+        let actor = WakeActor::Player(SeatId(0));
+        let wake = poll(&store, &coord, actor);
+        assert_eq!(wake["kind"], "morning_guesses");
+        {
+            let mut st = store.lock().unwrap();
+            for tool in ["say", "nominate", "day_action", "open_nominations"] {
+                assert!(coord
+                    .run_tool(
+                        &mut st,
+                        Some(GameId(gid)),
+                        Some(actor),
+                        tool,
+                        TurnCheck::default(),
+                        |_| panic!("premature discussion")
+                    )
+                    .is_err());
+            }
+            coord
+                .inner
+                .lock()
+                .unwrap()
+                .morning
+                .as_mut()
+                .unwrap()
+                .expire();
+            let game = st.get(GameId(gid)).unwrap();
+            assert!(!coord.is_current(game, GameId(gid), actor, wake["wake_id"].as_str().unwrap()));
+            assert_eq!(
+                coord
+                    .submit_guesses(game, actor, None, &Value::Null)
+                    .unwrap_err(),
+                STALE_WAKE
+            );
+        }
+        elapse_stall_tick(&coord);
+        let discussion = poll(&store, &coord, actor);
+        assert_eq!(discussion["kind"], "discuss");
+        assert_eq!(coord.rotation(), 0);
+        assert_ne!(discussion["wake_id"], wake["wake_id"]);
     }
 
     fn elapse_stall_tick(coord: &WakeCoordinator) {

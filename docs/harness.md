@@ -175,11 +175,10 @@ the runner receives.
 
 ## Turn order (scheduling)
 
-Trouble Brewing is strictly **sequential**. `plan_ticks` (`src/harness/scheduler.rs`) still
-picks **exactly one** actor (plus, rarely, a host fallback). That plan is consumed by
-**`await_turn`** long-polls rather than by spawning a new headless process per turn: each
-agent stays blocked in `await_turn` until it is their turn, then receives a wake payload
-with why they were woken and which actions are legal.
+The coordinator handles [private morning guesses](#private-morning-guesses)
+in parallel. For game actions, `plan_ticks` schedules one actor at a time
+with a host fallback for stalled turns. Each agent waits in `await_turn`
+until it receives instructions for its next action.
 
 The host is **minimal**: it is woken only for genuine Storyteller decisions and stall
 fallbacks. The engine self-drives the rest — a player's `nominate` auto-opens the vote
@@ -191,6 +190,7 @@ fallbacks. The engine self-drives the rest — a player's `nominate` auto-opens 
 | Lobby | Host → `start_game` (normally already done by the TUI at launch) |
 | Night, `pending_host` set | Host → resolve that one Storyteller decision |
 | Night, `pending_night` set | **only that seat** → its night action (targeted wake prompt) |
+| Dawn | All players privately guess the characters in parallel |
 | Day / Discussion | **one living player at a time**, seat order, `DISCUSSION_ROUNDS` (2) full table rounds — no host. A public `say.to` inserts an immediate extra wake for the target (does not consume a RR slot; directed send/receive cap 6 each) |
 | Day / Discussion, rounds spent | Host → `open_nominations` |
 | Day / Nominations, no open vote | Offer each eligible living player a turn. After a full pass without a nomination, the host calls `end_nominations`. |
@@ -281,6 +281,21 @@ On normal shutdown the harness stops the agent processes and removes the work ro
   fields on `HarnessConfig` (`disallowed_tools`, `no_memory`, `grok_sandbox`). Removals must be
   self-consistent — `search_replace` (edit) requires `read_file`, so both are removed together or
   grok refuses to start.
+
+## Private morning guesses
+
+At each dawn the harness shows all players the public roster and overnight events.
+Before anyone speaks, every player, including dead players, gets a
+`morning_guesses` wake. Players submit `submit_role_guesses` with the day number and
+one current character guess per seat, including their own, in order from P0.
+The harness checks names against the script and gives no feedback on accuracy.
+
+The round runs in parallel. Discussion starts when everyone submits or after
+120 seconds. The harness keeps each player's latest submission in memory and
+includes it only in that player's later wake prompts, even after a reconnect.
+Guesses stay out of public chat, the Storyteller's prompts, the Calls panel
+and the results log. As with other private information, agents may mention
+their suspicions in later speech or reasoning.
 
 ## Continuous sessions (`await_turn`)
 

@@ -58,8 +58,14 @@ pub const DISCUSSION_ROUNDS: usize = 2;
 /// What a player agent should do this cycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlayerTask {
+    Morning {
+        day: u32,
+        count: usize,
+    },
     /// The engine is waiting on this seat's night choice.
-    NightWake { prompt: String },
+    NightWake {
+        prompt: String,
+    },
     /// Day discussion: it is this seat's turn to speak (round-robin, one at a
     /// time). `last_round` = final talk round before the day moves on.
     /// `directed_reply` = woken because someone publicly addressed them with

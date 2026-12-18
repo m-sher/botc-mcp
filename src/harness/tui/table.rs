@@ -297,6 +297,7 @@ pub(super) fn task_label(target: &SchedTarget) -> String {
             } => "Ending the day".into(),
         },
         SchedTarget::Player { task, .. } => match task {
+            PlayerTask::Morning { .. } => "Private role guesses".into(),
             PlayerTask::NightWake { .. } => "Night action".into(),
             PlayerTask::Discuss {
                 directed_reply: true,

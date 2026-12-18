@@ -23,6 +23,9 @@ pub const DENY_ALL: &[&str] = &["create_game"];
 
 /// Whether `name` is available to a host (`is_host`) or player proxy.
 pub fn tool_allowed(name: &str, is_host: bool) -> bool {
+    if is_host && name == "submit_role_guesses" {
+        return false;
+    }
     if DENY_ALL.contains(&name) {
         return false;
     }

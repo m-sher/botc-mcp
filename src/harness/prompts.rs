@@ -8,7 +8,7 @@ use crate::harness::scheduler::{HostTask, PlayerTask};
 /// resume ticks, so re-state it. Identical for every backend.
 const ACT_VIA_TOOLS: &str = "REMINDER: only tool calls do anything — any prose you write is \
 discarded and reaches no one. To act you MUST call the matching tool (say / vote / nominate / \
-night_action / host_decide / skip_night_action); do not merely describe or announce your move.";
+night_action / submit_role_guesses / host_decide / skip_night_action); do not merely describe or announce your move.";
 
 pub fn player_kickoff(display_name: &str, seat: SeatId, game_id: u64, n_players: usize) -> String {
     format!(
@@ -30,6 +30,7 @@ it, actually call it. Never write the call out as prose/JSON in your reply; that
 Your token is **already bound** in the MCP proxy — do not invent tokens. Always pass game_id={game_id}.
 Typical tools (search for these):
 - get_public_state / get_public_log — shared table
+- submit_role_guesses on your private morning turn, before public discussion
 - get_private_state — your secret role and private inbox (Drunk: you only see a Townsfolk face)
 - get_character_rules / list_characters / list_rules_topics / get_rules_topic — public rules
 - say — public chat, **day only** (at night players are asleep and silent; say is rejected at night)
@@ -308,6 +309,10 @@ pub fn player_task_tick(
     // Each turn spells out: why woken, the legal actions (with exact arg shapes),
     // and what ends the turn — so the model never has to guess the protocol.
     let (why, actions) = match task {
+        PlayerTask::Morning { day, count } => (
+            format!("Day {day} dawn. Before discussion, review the living and dead roster and overnight events below. Check get_private_state for your own identity and latest information. Even if dead, privately estimate every player's current character."),
+            format!("Call submit_role_guesses with day={day} and roles, an array of exactly {count} Trouble Brewing character names in order from P0 to P{}. Include yourself and dead seats. Give your honest best guesses even if uncertain. Only you receive your guesses back. No public speech or explanations. Characters: {}.", count-1, crate::tools::list_character_pool().iter().map(|c| c.name).collect::<Vec<_>>().join(", ")),
+        ),
         PlayerTask::NightWake { prompt } => (
             format!(
                 "It is night and **you are being woken for your night action**. The Storyteller \
