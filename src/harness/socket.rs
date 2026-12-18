@@ -233,47 +233,11 @@ fn dispatch(
                     };
                 }
             };
-            let token = req
-                .arguments
-                .get("token")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            // Resolve the calling seat once (host/player) for gating + liveness.
-            let actor = resolve_wake_actor(store, &req.arguments);
-            if let Some(a) = actor {
-                wake.note_activity(a);
-            }
-            let outcome = if name == "await_turn" {
-                invoke_await_turn(store, wake, &req.arguments)
-            } else if turn_gated_tool(name)
-                && actor
-                    .map(|a| !wake.is_scheduled_for(store, a, name))
-                    .unwrap_or(false)
-            {
-                // Turn gate: a phase-advancing tool is only legal when the live
-                // plan schedules THIS actor for it — only the scheduled actor
-                // advances state, so an always-on session cannot end the day
-                // while a player is still mid-nomination.
-                // If the caller can't be resolved to a seat (actor None), fall
-                // through so the engine returns its own precise auth/arg error.
-                let who = actor.map(|a| a.label()).unwrap_or_else(|| "?".into());
-                crate::dlog!(
-                    "GATE-BLOCK {who} tool={name} — not this actor's turn (not scheduled)"
-                );
-                Err(format!(
-                    "not your turn: `{name}` is only legal when it is your scheduled turn. \
-                     Call await_turn and act on the wake it returns."
-                ))
-            } else {
-                let r = mcp_server::invoke_named_tool(store, name, req.arguments.clone());
-                // MCP wraps tool failures as Ok({ isError: true }) — do NOT treat
-                // those as completing a wake.
-                if tool_call_succeeded(&r) {
-                    if let Some(a) = actor {
-                        wake.note_tool_success(store, a, name);
-                    }
-                }
-                r
+            let token = mcp_server::credential(&req.arguments);
+            let outcome = match &token {
+                Err(e) => Err(e.clone()),
+                Ok(_) if name == "await_turn" => invoke_await_turn(store, wake, &req.arguments),
+                Ok(token) => invoke_game_tool(store, wake, name, &req.arguments, *token),
             };
             let (ok, err, result_preview) = match &outcome {
                 Ok(v) if mcp_result_is_error(v) => {
@@ -283,7 +247,7 @@ fn dispatch(
                 Err(e) => (false, Some(e.clone()), None),
             };
             action_log.record_rpc(
-                token.as_deref(),
+                token.ok().flatten(),
                 name,
                 &req.arguments,
                 ok,
@@ -314,17 +278,27 @@ fn dispatch(
     }
 }
 
-fn resolve_wake_actor(store: &SharedStore, args: &Value) -> Option<WakeActor> {
-    use crate::auth::Token;
-    let game_id = args.get("game_id").and_then(|v| v.as_u64())?;
-    // Match the engine's auth surface: accept token / host_token / player_token.
-    let tok = ["token", "host_token", "player_token"]
-        .iter()
-        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))?;
-    let st = store.lock().ok()?;
-    let game = st.get(GameId(game_id))?;
-    let actor = game.tokens.resolve(&Token::from_shared(tok))?;
-    Some(WakeActor::from_auth(actor))
+fn invoke_game_tool(
+    store: &SharedStore,
+    wake: &WakeCoordinator,
+    name: &str,
+    args: &Value,
+    token: Option<&str>,
+) -> Result<Value, String> {
+    // Resolve auth, authorize the specific wake, execute and consume the
+    // completed wake within one store lock acquisition.
+    let mut st = store
+        .lock()
+        .map_err(|_| "store lock poisoned".to_string())?;
+    let game_id = args.get("game_id").and_then(Value::as_u64).map(GameId);
+    let actor = game_id
+        .and_then(|id| st.get(id))
+        .zip(token)
+        .and_then(|(game, token)| game.tokens.resolve(&crate::auth::Token::from_shared(token)))
+        .map(WakeActor::from_auth);
+    wake.run_tool(&mut st, game_id, actor, name, turn_gated_tool(name), |st| {
+        mcp_server::invoke_named_tool_locked(st, name, args.clone())
+    })
 }
 
 fn invoke_await_turn(
@@ -337,10 +311,8 @@ fn invoke_await_turn(
         .get("game_id")
         .and_then(|v| v.as_u64())
         .ok_or_else(|| "await_turn requires game_id".to_string())?;
-    let token = args
-        .get("token")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "await_turn requires token".to_string())?;
+    let token =
+        mcp_server::credential(args)?.ok_or_else(|| "await_turn requires token".to_string())?;
     let budget_secs = args
         .get("budget_secs")
         .and_then(|v| v.as_u64())
@@ -371,17 +343,8 @@ fn invoke_await_turn(
         (wa, name)
     };
 
-    // Bind only when unbound. A mismatched id against an already-bound game must
-    // not wipe rotation/outstanding for the live table (stale/hallucinated game_id).
-    match wake.game_id() {
-        None => wake.set_game_id(game_id),
-        Some(bound) if bound == game_id => {}
-        Some(bound) => {
-            return Err(format!(
-                "await_turn game_id={game_id} does not match bound game_id={bound}"
-            ));
-        }
-    }
+    wake.bind_game_id(game_id)?;
+    wake.note_activity(wake_actor);
 
     let structured = wake.await_turn(
         store,
@@ -399,7 +362,7 @@ fn invoke_await_turn(
 }
 
 /// Tools that advance day/night/turn state and are only legal when the live plan
-/// schedules this actor for them (checked via [`WakeCoordinator::is_scheduled_for`]).
+/// schedules this actor for a matching delivered wake (checked via [`WakeCoordinator::run_tool`]).
 ///
 /// Deliberately NOT gated:
 /// - reads (`get_*`, `list_*`), `create_game`, `await_turn` — no turn to hold;
@@ -420,11 +383,6 @@ fn turn_gated_tool(name: &str) -> bool {
         name,
         "open_nominations" | "end_nominations" | "close_vote" | "host_decide" | "skip_night_action"
     )
-}
-
-/// True when `invoke_named_tool` produced a genuine success (not MCP isError).
-fn tool_call_succeeded(r: &Result<Value, String>) -> bool {
-    matches!(r, Ok(v) if !mcp_result_is_error(v))
 }
 
 fn mcp_result_is_error(v: &Value) -> bool {
@@ -512,11 +470,55 @@ mod tests {
             "content": [{ "type": "text", "text": "not your wake" }],
             "isError": true
         });
-        assert!(tool_call_succeeded(&Ok(ok)));
-        assert!(!tool_call_succeeded(&Ok(err.clone())));
-        assert!(!tool_call_succeeded(&Err("transport".into())));
+        assert!(!mcp_result_is_error(&ok));
         assert!(mcp_result_is_error(&err));
         assert_eq!(mcp_error_message(&err), "not your wake");
+    }
+
+    #[test]
+    fn conflicting_credentials_rejected_by_socket_and_engine() {
+        let store = mcp_server::new_shared_store();
+        let game =
+            crate::game::Game::create((0..5).map(|i| format!("P{i}")).collect(), 42).unwrap();
+        let host = game.host_token;
+        let player = &game.player_tokens[0];
+        let id = store.lock().unwrap().insert(game.game);
+        let wake = WakeCoordinator::new();
+        wake.set_game_id(id.0);
+        let log = ActionLog::default();
+        let args = json!({
+            "game_id": id.0,
+            "token": "invalid",
+            "host_token": host.as_str(),
+            "player_token": player.as_str(),
+        });
+        for tool in ["start_game", "get_public_state", "await_turn"] {
+            let response = dispatch(
+                &store,
+                &wake,
+                &log,
+                RpcRequest {
+                    id: 1,
+                    op: "tool".into(),
+                    name: Some(tool.into()),
+                    arguments: args.clone(),
+                },
+            );
+            assert!(!response.ok, "{tool}");
+            assert!(response.error.unwrap().contains("conflicting"));
+            assert!(mcp_server::invoke_named_tool(&store, tool, args.clone())
+                .unwrap_err()
+                .contains("conflicting"));
+        }
+        assert!(matches!(
+            store.lock().unwrap().get(id).unwrap().phase,
+            crate::game::Phase::Lobby
+        ));
+        // The proxy supplies two aliases with identical values; those remain valid.
+        let valid = json!({
+            "game_id": id.0, "token": host.as_str(), "host_token": host.as_str()
+        });
+        assert!(mcp_server::invoke_named_tool(&store, "get_public_state", valid).is_ok());
     }
 
     #[test]

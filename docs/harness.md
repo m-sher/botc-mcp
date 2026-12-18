@@ -131,20 +131,22 @@ fallbacks. The engine self-drives the rest — a player's `nominate` auto-opens 
 | Night, `pending_host` set | Host → resolve that one Storyteller decision |
 | Night, `pending_night` set | **only that seat** → its night action (targeted wake prompt) |
 | Day / Discussion | **one living player at a time**, seat order, `DISCUSSION_ROUNDS` (2) full table rounds — no host. A public `say.to` inserts an immediate extra wake for the target (does not consume a RR slot; directed send/receive cap 6 each) |
-| Day / Discussion, rounds spent | Host → `open_nominations` + `end_nominations` (close the day) |
-| Day / Nominations, no open vote | one living player who hasn't nominated yet (rotating) — no host |
+| Day / Discussion, rounds spent | Host → `open_nominations` |
+| Day / Nominations, no open vote | Offer each eligible living player a turn. After a full pass without a nomination, the host calls `end_nominations`. |
 | Day / Nominations, vote open | **one voter at a time, clockwise from the nominee**, shown the tally so far |
 | Ended | nobody — auto-tick disarms |
 
-**Stall escalation.** If the engine sits on the same wait for several cycles, the scheduler
-escalates: a stuck night wake → host `skip_night_action`; a stalled **voter** first yields the
-floor (each stalled cycle offers the *next* pending voter, so nobody blocks the queue) and only
-after every pending voter has been offered does the host `close_vote` (missing votes count
-"no"); nobody nominating after everyone had a turn → host `end_nominations`. **The escalation
-tick is host-only** — the stuck agent is not co-scheduled, so the host override can never race
-a recovering player. Signatures include progress counts and the living roster, so every landed
-vote, new nomination, or death resets the window. A host that repeats the same fallback 5×
-without progress stops auto-advance (`t` resumes).
+**Stall escalation.** Each 45-second interval without progress adds a stall tick. Repeated
+polling preserves the timer. After three ticks the host can skip a stuck night action.
+Discussion and nomination offers advance after three ticks or eight unanswered deliveries.
+Each timed-out nomination offer counts for that seat alone. A stalled vote moves to the next
+pending voter each tick. Once every pending voter has had an opportunity and at least three
+ticks have elapsed, the host can close voting.
+
+The harness checks the host's delivered wake against the current game while holding the
+same lock used to perform the action. If a player has already acted, the host must call
+`await_turn` again. Requests supplying different values for `token`, `host_token` or
+`player_token` are rejected.
 
 The one-time **kickoff** still fans out to every agent (orientation only — the first night has
 no talking); ongoing play is one turn at a time, so every speaker sees everything said before
@@ -226,7 +228,7 @@ Agents are **long-lived** headless processes (one kickoff, then `--resume` only 
 | tool timeout / error | Client cancelled the call | Call `await_turn` again (same seq) |
 | `game_over` | Engine finished | Stop |
 
-Wakes are **durable** until a resolving tool succeeds (`night_action`, `say`, `vote`, host tools, …). A timeout after the server tried to deliver still redelivers the same `wake_id`.
+Each agent has its own wake sequence. A retry returns the same `wake_id` while the offer remains current. Completing an action, timing out an offer or moving to a new phase can retire the wake.
 
 Timeouts (defaults):
 

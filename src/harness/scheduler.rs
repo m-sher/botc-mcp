@@ -231,20 +231,15 @@ pub fn plan_ticks(game: &Game, rotation: usize, stall: usize) -> Vec<SchedTarget
                     .filter(|s| s.alive && !game.day_nominators.contains(&s.id))
                     .map(|s| s.id)
                     .collect();
-                // End when every eligible seat has had a fair offer. Continuous
-                // sessions only wall-clock-bump stall (~45s), so agents can
-                // "Pass."-say around the table forever (rot → 100+) while stall
-                // stays 0–1. Also accept `rotation` so one full lap of offers
-                // ends the day without waiting on the wall clock.
-                let need = eligible.len().max(2);
-                let everyone_had_a_turn = stall >= need || rotation >= need;
-                if eligible.is_empty() || everyone_had_a_turn {
+                // Rotation counts completed or timed-out offers in this lap.
+                // A single disconnected player cannot consume the other seats' offers.
+                if rotation >= eligible.len() {
                     return vec![SchedTarget::Host(HostTask::EndDay {
                         in_discussion: false,
                     })];
                 }
                 vec![SchedTarget::Player {
-                    seat: eligible[rotation % eligible.len()],
+                    seat: eligible[rotation],
                     task: PlayerTask::Nominate,
                 }]
             }
@@ -268,11 +263,12 @@ pub fn wait_signature(game: &Game, rotation: usize) -> Option<String> {
     match &game.phase {
         Phase::FirstNight { .. } | Phase::Night { .. } => {
             if let Some(ph) = &game.pending_host {
-                Some(format!("night_host:{}", ph.kind_str()))
+                Some(format!("night_host:{:?}:{ph:?}", game.phase))
             } else {
                 game.pending_night
                     .as_ref()
-                    .map(|w| format!("night_wake:{}", w.seat.0))
+                    .map(|w| format!("night_wake:{:?}:{w:?}", game.phase))
+                    .or_else(|| Some(format!("night_idle:{:?}", game.phase)))
             }
         }
         Phase::Day {
@@ -281,7 +277,10 @@ pub fn wait_signature(game: &Game, rotation: usize) -> Option<String> {
             ..
         } => {
             if let Some(s) = game.pending_directed_wake {
-                return Some(format!("dir_wake:{}", s.0));
+                return Some(format!(
+                    "dir_wake:{}:{}",
+                    s.0, game.directed_say_received[s.0 as usize]
+                ));
             }
             let living: Vec<SeatId> = game
                 .seats
@@ -610,14 +609,8 @@ mod tests {
             })
             .collect();
         assert!(!seats.contains(&0));
-        // Once everyone had a turn with no new nomination (stall), host ends the day.
-        let done = plan_ticks(&g, 0, 6);
-        assert_eq!(
-            done,
-            vec![SchedTarget::Host(HostTask::EndDay {
-                in_discussion: false
-            })]
-        );
+        // A timeout count alone does not establish that anyone else was offered a turn.
+        assert_eq!(plan_ticks(&g, 0, 6), plan_ticks(&g, 0, 0));
         // Continuous-session path: one full lap of offers via rotation (even if
         // wall-clock stall is still 0) must also hand the day to the host.
         let by_rot = plan_ticks(&g, 6, 0);
@@ -796,7 +789,7 @@ mod tests {
             }
             t => panic!("expected RR Discuss after stall, got {t:?}"),
         }
-        assert_eq!(wait_signature(&g, 0).as_deref(), Some("dir_wake:4"));
+        assert_eq!(wait_signature(&g, 0).as_deref(), Some("dir_wake:4:0"));
     }
 
     #[test]

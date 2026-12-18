@@ -393,6 +393,26 @@ pub fn list_tool_descriptors() -> Vec<Value> {
 }
 
 fn call_tool(store: &SharedStore, name: &str, args: Value) -> Result<Value, RpcError> {
+    let mut guard = store.lock().map_err(|_| RpcError {
+        code: -32000,
+        message: "store lock poisoned".into(),
+        data: None,
+    })?;
+    call_tool_locked(&mut guard, name, args)
+}
+
+/// Invoke a tool while the caller holds the shared store lock. The harness
+/// checks the scheduled wake and completes it under this same lock.
+pub(crate) fn invoke_named_tool_locked(
+    store: &mut GameStore,
+    name: &str,
+    args: Value,
+) -> Result<Value, String> {
+    call_tool_locked(store, name, args).map_err(|e| e.message)
+}
+
+fn call_tool_locked(store: &mut GameStore, name: &str, args: Value) -> Result<Value, RpcError> {
+    credential(&args).map_err(invalid_params)?;
     match invoke_tool(store, name, args) {
         Ok(structured) => {
             let text = structured.to_string();
@@ -416,7 +436,7 @@ fn call_tool(store: &SharedStore, name: &str, args: Value) -> Result<Value, RpcE
     }
 }
 
-fn invoke_tool(store: &SharedStore, name: &str, args: Value) -> Result<Value, RpcError> {
+fn invoke_tool(store: &mut GameStore, name: &str, args: Value) -> Result<Value, RpcError> {
     match name {
         "create_game" => tool_create_game(store, args),
         "start_game" => tool_start_game(store, args),
@@ -487,28 +507,29 @@ fn require_game_id(args: &Value) -> Result<GameId, RpcError> {
     Ok(GameId(id))
 }
 
-fn require_token(args: &Value, key: &str) -> Result<Token, RpcError> {
-    let s = args
-        .get(key)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| invalid_params(format!("missing {key} (string)")))?;
-    Ok(Token::from_shared(s))
+/// Accept legacy aliases, but require every supplied credential to be a
+/// string identifying the same token, so routing and execution agree.
+pub(crate) fn credential(args: &Value) -> Result<Option<&str>, String> {
+    let mut token = None;
+    for key in ["token", "host_token", "player_token"] {
+        if let Some(value) = args.get(key) {
+            let value = value
+                .as_str()
+                .ok_or_else(|| format!("{key} must be a string"))?;
+            if token.is_some_and(|previous| previous != value) {
+                return Err("conflicting token, host_token or player_token credentials".into());
+            }
+            token = Some(value);
+        }
+    }
+    Ok(token)
 }
 
-/// Prefer `token`, fall back to `host_token` / `player_token`.
 fn any_token(args: &Value) -> Result<Token, RpcError> {
-    if let Some(s) = args.get("token").and_then(|v| v.as_str()) {
-        return Ok(Token::from_shared(s));
-    }
-    if let Some(s) = args.get("host_token").and_then(|v| v.as_str()) {
-        return Ok(Token::from_shared(s));
-    }
-    if let Some(s) = args.get("player_token").and_then(|v| v.as_str()) {
-        return Ok(Token::from_shared(s));
-    }
-    Err(invalid_params(
-        "missing token (or host_token / player_token)",
-    ))
+    credential(args)
+        .map_err(invalid_params)?
+        .map(Token::from_shared)
+        .ok_or_else(|| invalid_params("missing token (or host_token / player_token)"))
 }
 
 fn seat_id(v: &Value) -> Result<SeatId, RpcError> {
@@ -519,18 +540,6 @@ fn seat_id(v: &Value) -> Result<SeatId, RpcError> {
         return Err(invalid_params("seat id out of range"));
     }
     Ok(SeatId(n as u8))
-}
-
-fn with_store_mut<F, R>(store: &SharedStore, f: F) -> Result<R, RpcError>
-where
-    F: FnOnce(&mut GameStore) -> Result<R, RpcError>,
-{
-    let mut guard = store.lock().map_err(|_| RpcError {
-        code: -32000,
-        message: "store lock poisoned".into(),
-        data: None,
-    })?;
-    f(&mut guard)
 }
 
 fn parse_character(name: &str) -> Result<Character, RpcError> {
@@ -571,7 +580,7 @@ fn parse_character(name: &str) -> Result<Character, RpcError> {
 
 // ── tool handlers ────────────────────────────────────────────────────────────
 
-fn tool_create_game(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_create_game(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     let names: Vec<String> = args
         .get("names")
         .and_then(|v| v.as_array())
@@ -591,23 +600,21 @@ fn tool_create_game(store: &SharedStore, args: Value) -> Result<Value, RpcError>
     // Optional salt: omit → CSPRNG (production); provide with seed for full deterministic replay.
     let secret_salt = args.get("secret_salt").and_then(|v| v.as_u64());
 
-    with_store_mut(store, |st| {
-        let resp = tools::create_game(st, names, seed, secret_salt).map_err(tool_err)?;
-        Ok(json!({
-            "game_id": resp.game_id.0,
-            "host_token": resp.host_token.as_str(),
-            "players": resp.players.iter().map(|p| json!({
-                "seat_id": p.seat_id.0,
-                "name": p.name,
-                "player_token": p.player_token.as_str(),
-            })).collect::<Vec<_>>()
-        }))
-    })
+    let resp = tools::create_game(store, names, seed, secret_salt).map_err(tool_err)?;
+    Ok(json!({
+        "game_id": resp.game_id.0,
+        "host_token": resp.host_token.as_str(),
+        "players": resp.players.iter().map(|p| json!({
+            "seat_id": p.seat_id.0,
+            "name": p.name,
+            "player_token": p.player_token.as_str(),
+        })).collect::<Vec<_>>()
+    }))
 }
 
-fn tool_start_game(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_start_game(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     let game_id = require_game_id(&args)?;
-    let host = require_token(&args, "host_token").or_else(|_| any_token(&args))?;
+    let host = any_token(&args)?;
     let assignments = if let Some(arr) = args.get("assignments").and_then(|v| v.as_array()) {
         let mut out = Vec::with_capacity(arr.len());
         for item in arr {
@@ -721,60 +728,54 @@ fn tool_start_game(store: &SharedStore, args: Value) -> Result<Value, RpcError> 
         st_choice_mode,
     };
 
-    with_store_mut(store, |st| {
-        let game = st
-            .get_mut(game_id)
-            .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
-        tools::start_game(game, &host, opts).map_err(tool_err)?;
-        Ok(json!({ "ok": true, "phase": format!("{:?}", game.phase) }))
-    })
+    let game = store
+        .get_mut(game_id)
+        .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
+    tools::start_game(game, &host, opts).map_err(tool_err)?;
+    Ok(json!({ "ok": true, "phase": format!("{:?}", game.phase) }))
 }
 
-fn tool_get_public_state(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_get_public_state(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     let game_id = require_game_id(&args)?;
     let token = any_token(&args)?;
-    with_store_mut(store, |st| {
-        let game = st
-            .get(game_id)
-            .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
-        let view = tools::get_public_state(game, &token).map_err(tool_err)?;
-        Ok(json!({
-            "phase": view.phase,
-            "seats": view.seats.iter().map(|s| json!({
-                "id": s.id.0,
-                "name": s.name,
-                "alive": s.alive,
-                "ghost_vote_available": s.ghost_vote_available,
-            })).collect::<Vec<_>>(),
-            "winner": view.winner.map(winner_json),
-            "directed_say": {
-                "cap": view.directed_say_cap,
-                "sent": view.directed_say_sent,
-                "received": view.directed_say_received,
-                "note": "Optional say.to publicly addresses a seat and wakes them during discussion. Each seat may send or receive at most `cap` directed says per discussion day. Check counts before directing.",
-            },
-        }))
-    })
+    let game = store
+        .get(game_id)
+        .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
+    let view = tools::get_public_state(game, &token).map_err(tool_err)?;
+    Ok(json!({
+        "phase": view.phase,
+        "seats": view.seats.iter().map(|s| json!({
+            "id": s.id.0,
+            "name": s.name,
+            "alive": s.alive,
+            "ghost_vote_available": s.ghost_vote_available,
+        })).collect::<Vec<_>>(),
+        "winner": view.winner.map(winner_json),
+        "directed_say": {
+            "cap": view.directed_say_cap,
+            "sent": view.directed_say_sent,
+            "received": view.directed_say_received,
+            "note": "Optional say.to publicly addresses a seat and wakes them during discussion. Each seat may send or receive at most `cap` directed says per discussion day. Check counts before directing.",
+        },
+    }))
 }
 
-fn tool_get_public_log(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_get_public_log(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     let game_id = require_game_id(&args)?;
     let token = any_token(&args)?;
     let cursor = args.get("cursor").and_then(|v| v.as_u64()).unwrap_or(0);
-    with_store_mut(store, |st| {
-        let game = st
-            .get(game_id)
-            .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
-        let log = tools::get_public_log(game, &token, cursor).map_err(tool_err)?;
-        let events: Vec<Value> = log
-            .iter()
-            .map(|(id, e)| json!({ "id": id, "event": public_event_json(e) }))
-            .collect();
-        Ok(json!({ "events": events }))
-    })
+    let game = store
+        .get(game_id)
+        .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
+    let log = tools::get_public_log(game, &token, cursor).map_err(tool_err)?;
+    let events: Vec<Value> = log
+        .iter()
+        .map(|(id, e)| json!({ "id": id, "event": public_event_json(e) }))
+        .collect();
+    Ok(json!({ "events": events }))
 }
 
-fn tool_get_private_state(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_get_private_state(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     let game_id = require_game_id(&args)?;
     let token = any_token(&args)?;
     let cursor = args
@@ -782,29 +783,27 @@ fn tool_get_private_state(store: &SharedStore, args: Value) -> Result<Value, Rpc
         .or_else(|| args.get("cursor"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    with_store_mut(store, |st| {
-        let game = st
-            .get(game_id)
-            .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
-        let view = tools::get_private_state(game, &token, cursor).map_err(tool_err)?;
-        Ok(json!({
-            "seat": view.seat.0,
-            "name": view.name,
-            "alive": view.alive,
-            "character_label": view.character_label,
-            "team_label": view.team_label,
-            "rules_path": view.rules_path,
-            "private_messages_since": view.private_messages_since.iter().map(|(id, m)| {
-                json!({ "id": id, "message": private_message_json(m) })
-            }).collect::<Vec<_>>(),
-            "awaiting_action": view.awaiting_action,
-            "awaiting": view.awaiting.as_ref().map(|a| json!({
-                "action": a.action,
-                "prompt": a.prompt,
-                "schema": choice_schema_json(&a.schema),
-            })),
-        }))
-    })
+    let game = store
+        .get(game_id)
+        .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
+    let view = tools::get_private_state(game, &token, cursor).map_err(tool_err)?;
+    Ok(json!({
+        "seat": view.seat.0,
+        "name": view.name,
+        "alive": view.alive,
+        "character_label": view.character_label,
+        "team_label": view.team_label,
+        "rules_path": view.rules_path,
+        "private_messages_since": view.private_messages_since.iter().map(|(id, m)| {
+            json!({ "id": id, "message": private_message_json(m) })
+        }).collect::<Vec<_>>(),
+        "awaiting_action": view.awaiting_action,
+        "awaiting": view.awaiting.as_ref().map(|a| json!({
+            "action": a.action,
+            "prompt": a.prompt,
+            "schema": choice_schema_json(&a.schema),
+        })),
+    }))
 }
 
 fn tool_get_character_rules(args: Value) -> Result<Value, RpcError> {
@@ -865,54 +864,52 @@ fn tool_get_rules_topic(args: Value) -> Result<Value, RpcError> {
     }))
 }
 
-fn tool_get_host_state(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_get_host_state(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     let game_id = require_game_id(&args)?;
     let token = any_token(&args)?;
-    with_store_mut(store, |st| {
-        let game = st
-            .get(game_id)
-            .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
-        let view = tools::get_host_state(game, &token).map_err(tool_err)?;
-        Ok(json!({
-            "seed": view.seed,
-            "secret_salt": view.secret_salt,
-            "phase": view.phase,
-            "seats": view.seats.iter().map(|s| json!({
-                "seat_id": s.seat_id.0,
-                "name": s.name,
-                "alive": s.alive,
-                "ghost_vote_available": s.ghost_vote_available,
-                "true_character": s.true_character,
-                "believed_character": s.believed_character,
-                "poisoned": s.poisoned,
-                "is_drunk_outsider": s.is_drunk_outsider,
-                "monk_protected_tonight": s.monk_protected_tonight,
-                "slayer_used": s.slayer_used,
-                "virgin_ability_used": s.virgin_ability_used,
-                "butler_master": s.butler_master.map(|x| x.0),
-            })).collect::<Vec<_>>(),
-            "pending": view.pending.as_ref().map(|p| json!({
-                "seat_id": p.seat_id.0,
-                "prompt": p.prompt,
-                "schema": choice_schema_json(&p.schema),
-                "step_debug": p.step_debug,
-            })),
-            "pending_host": view.pending_host.as_ref().map(|p| json!({
-                "kind": p.kind,
-                "detail": p.detail,
-                "seats": p.seats.iter().map(|s| s.0).collect::<Vec<_>>(),
-            })),
-            "registration_mode": view.registration_mode,
-            "st_choice_mode": view.st_choice_mode,
-            "host_lie_queue_len": view.host_lie_queue_len,
-            "red_herring": view.red_herring.map(|s| s.0),
-            "demon_bluffs": view.demon_bluffs,
-            "winner": view.winner.map(winner_json),
-        }))
-    })
+    let game = store
+        .get(game_id)
+        .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
+    let view = tools::get_host_state(game, &token).map_err(tool_err)?;
+    Ok(json!({
+        "seed": view.seed,
+        "secret_salt": view.secret_salt,
+        "phase": view.phase,
+        "seats": view.seats.iter().map(|s| json!({
+            "seat_id": s.seat_id.0,
+            "name": s.name,
+            "alive": s.alive,
+            "ghost_vote_available": s.ghost_vote_available,
+            "true_character": s.true_character,
+            "believed_character": s.believed_character,
+            "poisoned": s.poisoned,
+            "is_drunk_outsider": s.is_drunk_outsider,
+            "monk_protected_tonight": s.monk_protected_tonight,
+            "slayer_used": s.slayer_used,
+            "virgin_ability_used": s.virgin_ability_used,
+            "butler_master": s.butler_master.map(|x| x.0),
+        })).collect::<Vec<_>>(),
+        "pending": view.pending.as_ref().map(|p| json!({
+            "seat_id": p.seat_id.0,
+            "prompt": p.prompt,
+            "schema": choice_schema_json(&p.schema),
+            "step_debug": p.step_debug,
+        })),
+        "pending_host": view.pending_host.as_ref().map(|p| json!({
+            "kind": p.kind,
+            "detail": p.detail,
+            "seats": p.seats.iter().map(|s| s.0).collect::<Vec<_>>(),
+        })),
+        "registration_mode": view.registration_mode,
+        "st_choice_mode": view.st_choice_mode,
+        "host_lie_queue_len": view.host_lie_queue_len,
+        "red_herring": view.red_herring.map(|s| s.0),
+        "demon_bluffs": view.demon_bluffs,
+        "winner": view.winner.map(winner_json),
+    }))
 }
 
-fn tool_say(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_say(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     let game_id = require_game_id(&args)?;
     let token = any_token(&args)?;
     let text = args
@@ -924,43 +921,37 @@ fn tool_say(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
         None | Some(Value::Null) => None,
         Some(v) => Some(seat_id(v)?),
     };
-    with_store_mut(store, |st| {
-        let game = st
-            .get_mut(game_id)
-            .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
-        let event_id = tools::say(game, &token, text, to).map_err(tool_err)?;
-        Ok(json!({ "event_id": event_id }))
-    })
+    let game = store
+        .get_mut(game_id)
+        .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
+    let event_id = tools::say(game, &token, text, to).map_err(tool_err)?;
+    Ok(json!({ "event_id": event_id }))
 }
 
-fn tool_st_announce(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_st_announce(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     let game_id = require_game_id(&args)?;
-    let host = require_token(&args, "host_token").or_else(|_| any_token(&args))?;
+    let host = any_token(&args)?;
     let text = args
         .get("text")
         .and_then(|v| v.as_str())
         .ok_or_else(|| invalid_params("st_announce requires text"))?
         .to_string();
-    with_store_mut(store, |st| {
-        let game = st
-            .get_mut(game_id)
-            .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
-        let event_id = tools::st_announce(game, &host, text).map_err(tool_err)?;
-        Ok(json!({ "event_id": event_id }))
-    })
+    let game = store
+        .get_mut(game_id)
+        .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
+    let event_id = tools::st_announce(game, &host, text).map_err(tool_err)?;
+    Ok(json!({ "event_id": event_id }))
 }
 
-fn tool_night_action(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_night_action(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     let game_id = require_game_id(&args)?;
     let token = any_token(&args)?;
     let payload = parse_night_payload(&args)?;
-    with_store_mut(store, |st| {
-        let game = st
-            .get_mut(game_id)
-            .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
-        tools::night_action(game, &token, payload).map_err(tool_err)?;
-        Ok(json!({ "ok": true }))
-    })
+    let game = store
+        .get_mut(game_id)
+        .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
+    tools::night_action(game, &token, payload).map_err(tool_err)?;
+    Ok(json!({ "ok": true }))
 }
 
 fn parse_night_payload(args: &Value) -> Result<NightActionPayload, RpcError> {
@@ -1052,7 +1043,7 @@ fn parse_night_payload(args: &Value) -> Result<NightActionPayload, RpcError> {
     Ok(NightActionPayload::Ack)
 }
 
-fn tool_day_action(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_day_action(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     let game_id = require_game_id(&args)?;
     let token = any_token(&args)?;
     let payload = {
@@ -1076,32 +1067,28 @@ fn tool_day_action(store: &SharedStore, args: Value) -> Result<Value, RpcError> 
             }
         }
     };
-    with_store_mut(store, |st| {
-        let game = st
-            .get_mut(game_id)
-            .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
-        tools::day_action(game, &token, payload).map_err(tool_err)?;
-        Ok(json!({ "ok": true }))
-    })
+    let game = store
+        .get_mut(game_id)
+        .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
+    tools::day_action(game, &token, payload).map_err(tool_err)?;
+    Ok(json!({ "ok": true }))
 }
 
-fn tool_nominate(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_nominate(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     let game_id = require_game_id(&args)?;
     let token = any_token(&args)?;
     let target = seat_id(
         args.get("target")
             .ok_or_else(|| invalid_params("nominate requires target"))?,
     )?;
-    with_store_mut(store, |st| {
-        let game = st
-            .get_mut(game_id)
-            .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
-        tools::nominate(game, &token, target).map_err(tool_err)?;
-        Ok(json!({ "ok": true }))
-    })
+    let game = store
+        .get_mut(game_id)
+        .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
+    tools::nominate(game, &token, target).map_err(tool_err)?;
+    Ok(json!({ "ok": true }))
 }
 
-fn tool_vote(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_vote(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     let game_id = require_game_id(&args)?;
     let token = any_token(&args)?;
     let nominee = seat_id(
@@ -1114,66 +1101,60 @@ fn tool_vote(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
         .or_else(|| args.get("yes"))
         .and_then(|v| v.as_bool())
         .ok_or_else(|| invalid_params("vote requires support (bool)"))?;
-    with_store_mut(store, |st| {
-        let game = st
-            .get_mut(game_id)
-            .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
-        tools::vote(game, &token, nominee, support).map_err(tool_err)?;
-        Ok(json!({ "ok": true }))
-    })
+    let game = store
+        .get_mut(game_id)
+        .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
+    tools::vote(game, &token, nominee, support).map_err(tool_err)?;
+    Ok(json!({ "ok": true }))
 }
 
-fn tool_pass_vote(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_pass_vote(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     let game_id = require_game_id(&args)?;
     let token = any_token(&args)?;
-    with_store_mut(store, |st| {
-        let game = st
-            .get_mut(game_id)
-            .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
-        tools::pass_vote(game, &token).map_err(tool_err)?;
-        Ok(json!({ "ok": true }))
-    })
+    let game = store
+        .get_mut(game_id)
+        .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
+    tools::pass_vote(game, &token).map_err(tool_err)?;
+    Ok(json!({ "ok": true }))
 }
 
-fn tool_open_nominations(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_open_nominations(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     host_phase_tool(store, args, tools::open_nominations)
 }
 
-fn tool_close_vote(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_close_vote(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     host_phase_tool(store, args, tools::close_vote)
 }
 
-fn tool_end_nominations(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_end_nominations(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     host_phase_tool(store, args, tools::end_nominations)
 }
 
-fn tool_skip_night_action(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_skip_night_action(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     host_phase_tool(store, args, tools::skip_night_action)
 }
 
-fn tool_host_queue_lie(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_host_queue_lie(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     let game_id = require_game_id(&args)?;
-    let host = require_token(&args, "host_token").or_else(|_| any_token(&args))?;
+    let host = any_token(&args)?;
     let text = args
         .get("text")
         .and_then(|v| v.as_str())
         .ok_or_else(|| invalid_params("host_queue_lie requires text"))?
         .to_string();
-    with_store_mut(store, |st| {
-        let game = st
-            .get_mut(game_id)
-            .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
-        tools::host_queue_lie(game, &host, text).map_err(tool_err)?;
-        Ok(json!({
-            "ok": true,
-            "host_lie_queue_len": game.host_lie_queue.len()
-        }))
-    })
+    let game = store
+        .get_mut(game_id)
+        .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
+    tools::host_queue_lie(game, &host, text).map_err(tool_err)?;
+    Ok(json!({
+        "ok": true,
+        "host_lie_queue_len": game.host_lie_queue.len()
+    }))
 }
 
-fn tool_host_decide(store: &SharedStore, args: Value) -> Result<Value, RpcError> {
+fn tool_host_decide(store: &mut GameStore, args: Value) -> Result<Value, RpcError> {
     let game_id = require_game_id(&args)?;
-    let host = require_token(&args, "host_token").or_else(|_| any_token(&args))?;
+    let host = any_token(&args)?;
     let ty = args
         .get("type")
         .or_else(|| args.get("decision"))
@@ -1225,28 +1206,24 @@ fn tool_host_decide(store: &SharedStore, args: Value) -> Result<Value, RpcError>
         }
         other => return Err(invalid_params(format!("unknown host_decide type: {other}"))),
     };
-    with_store_mut(store, |st| {
-        let game = st
-            .get_mut(game_id)
-            .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
-        tools::host_decide(game, &host, decision).map_err(tool_err)?;
-        Ok(json!({ "ok": true, "phase": format!("{:?}", game.phase) }))
-    })
+    let game = store
+        .get_mut(game_id)
+        .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
+    tools::host_decide(game, &host, decision).map_err(tool_err)?;
+    Ok(json!({ "ok": true, "phase": format!("{:?}", game.phase) }))
 }
 
-fn host_phase_tool<F>(store: &SharedStore, args: Value, f: F) -> Result<Value, RpcError>
+fn host_phase_tool<F>(store: &mut GameStore, args: Value, f: F) -> Result<Value, RpcError>
 where
     F: FnOnce(&mut crate::game::Game, &Token) -> Result<(), ToolError>,
 {
     let game_id = require_game_id(&args)?;
-    let host = require_token(&args, "host_token").or_else(|_| any_token(&args))?;
-    with_store_mut(store, |st| {
-        let game = st
-            .get_mut(game_id)
-            .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
-        f(game, &host).map_err(tool_err)?;
-        Ok(json!({ "ok": true, "phase": format!("{:?}", game.phase) }))
-    })
+    let host = any_token(&args)?;
+    let game = store
+        .get_mut(game_id)
+        .ok_or_else(|| tool_err(ToolError::BadRequest("unknown game_id")))?;
+    f(game, &host).map_err(tool_err)?;
+    Ok(json!({ "ok": true, "phase": format!("{:?}", game.phase) }))
 }
 
 // ── JSON serializers for domain types ────────────────────────────────────────

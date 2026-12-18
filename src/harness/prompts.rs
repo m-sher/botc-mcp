@@ -120,7 +120,8 @@ You stay in **this process for the whole game**. Idle **only** via MCP **`await_
 
 **You are only woken when a genuine Storyteller decision (or stall fallback) is needed** — you do
 not pace the day; nominations/votes/day-end are engine-driven. When `await_turn` returns
-`status=wake`, resolve that one item, then call `await_turn` again.
+`status=wake`, resolve that one item, then call `await_turn` again. If the pending item
+changes or your action is rejected as out of turn, return to `await_turn` for the next wake.
 
 **Everything you do happens through tool calls — nothing else does.** Prose you write as an ordinary
 reply is **discarded**: no one sees it and it changes nothing. Never narrate or summarize what you
@@ -130,7 +131,7 @@ stalls the game.
 - `pending_host` = night_info → the named player must learn something tonight. Author it with
   `host_decide`, or `skip_night_action` to let the engine pick valid default info. **If unsure, skip.**
 - `pending_host` = mayor_redirect / starpass_pick → make the choice with `host_decide` (or skip).
-- a `pending` player wake that's stuck → `skip_night_action` after a reasonable wait.
+- a stuck player wake identified by your current prompt → `skip_night_action` if still pending.
 - Reading rules (`get_rules_topic`, `get_character_rules`) is fine, but **do not spend the turn only
   reading** — finish by calling a host tool that changes the game.
 - Never leak grimoire contents in `st_announce` or public chat.
@@ -182,7 +183,7 @@ Public snapshot:
 Host hint:
 {host_hint}
 
-Call get_host_state. Resolve pending_host / stuck wakes / stalled day. Advance the game.
+Call `await_turn` and resolve the specific decision or fallback identified by its prompt.
 
 {tools_reminder}
 "#,
@@ -227,21 +228,19 @@ pub fn host_task_tick(
             "The night is paused waiting on **one** Storyteller decision from you:\n\n\
              {detail}\n\n\
              Call `get_host_state` if you want the exact details, then make that **one** decision \
-             (`host_decide` or `skip_night_action`). If unsure, `skip_night_action` always works and \
-             immediately advances the night. Never reveal the grimoire in public."
+             (`host_decide` or `skip_night_action`). If unsure, use the engine default via `skip_night_action`. \
+             Never reveal the grimoire in public."
         ),
         HostTask::AdvanceNight => {
             "It is night with no pending player wake and no pending decision. Advance the night: \
-             call `get_host_state`, then `skip_night_action` to move to the next wake. Keep advancing \
-             until a player must act or the day opens."
+             call `get_host_state`, then `skip_night_action` once to move to the next wake. Then call `await_turn`."
                 .to_string()
         }
         HostTask::SkipStuckWake { seat } => format!(
             "Player **seat {}** was woken but has not submitted a night action for several turns — \
              it is holding up the night. First call `get_host_state` and confirm the pending wake is \
              still seat {}; if it is, call `skip_night_action` to apply the engine default and advance. \
-             (If a different item is pending by then, resolve THAT one instead — `skip_night_action` \
-             applies to whatever is currently pending.)",
+             If the pending item has changed, call `await_turn` again.",
             seat.0, seat.0
         ),
         HostTask::CloseVoting => {
@@ -280,7 +279,7 @@ pub fn host_task_tick(
 below is the public view. Reading rules (`get_rules_topic`, `get_character_rules`) is allowed.
 
 ## What ends your turn
-Make the host tool call(s) above, optionally `st_announce` one short public line, then call
+Make the single host action above if the wake is still current, optionally `st_announce` one short public line, then call
 **`await_turn` again**. Do NOT free-text conclude and sit idle; do NOT narrate the day.
 
 ## Public snapshot

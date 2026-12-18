@@ -15,8 +15,11 @@ use serde_json::{json, Value};
 use crate::auth::Actor;
 use crate::game::{Game, GameId, Phase, SeatId};
 use crate::harness::prompts;
-use crate::harness::scheduler::{plan_ticks, wait_signature, HostTask, PlayerTask, SchedTarget};
+use crate::harness::scheduler::{
+    plan_ticks, wait_signature, HostTask, PlayerTask, SchedTarget, STALL_ESCALATE,
+};
 use crate::mcp_server::SharedStore;
+use crate::store::GameStore;
 
 /// Default server-side long-poll budget (seconds). Must stay well under Grok's
 /// per-tool `tool_timeouts.await_turn` (harness sets 3600s).
@@ -52,17 +55,17 @@ impl WakeActor {
     }
 }
 
-/// Max times the same outstanding wake may be redelivered without a completing
-/// tool. Caps the wrong-tool → await_turn → same wake spin before wall-clock
-/// stall escalation would fire.
+/// Max deliveries before skipping an unfinished discussion/nomination offer.
+/// Night and vote wakes retain their elapsed stall timers until the planner
+/// advances to another voter or host fallback.
 const MAX_WAKE_REDELIVERIES: u32 = 8;
 
 #[derive(Debug, Clone)]
 struct WakeEnvelope {
     seq: u64,
     wake_id: String,
-    /// Fingerprint of the scheduled target (for still-valid checks).
-    plan_key: String,
+    /// Exact engine wait for which this target was scheduled.
+    wait_sig: Option<String>,
     target: SchedTarget,
     /// Full wake text.
     prompt_text: String,
@@ -78,7 +81,8 @@ struct Inner {
     wait_sig: Option<String>,
     stage_key: String,
     last_stall_bump: Option<Instant>,
-    next_seq: u64,
+    /// Per-actor sequence, so public replies cannot reveal intervening private wakes.
+    next_seq: HashMap<WakeActor, u64>,
     /// Delivered wakes not yet completed by a resolving tool.
     outstanding: HashMap<WakeActor, WakeEnvelope>,
     /// Actors currently blocked inside `await_turn` (for UI).
@@ -114,7 +118,7 @@ impl WakeCoordinator {
                 wait_sig: None,
                 stage_key: String::new(),
                 last_stall_bump: None,
-                next_seq: 1,
+                next_seq: HashMap::new(),
                 outstanding: HashMap::new(),
                 waiters: HashMap::new(),
                 last_seen: HashMap::new(),
@@ -132,10 +136,28 @@ impl WakeCoordinator {
         g.wait_sig = None;
         g.stage_key.clear();
         g.outstanding.clear();
+        g.next_seq.clear();
         g.last_seen.clear();
         g.last_stall_bump = None;
         g.stopped = false;
         self.cv.notify_all();
+    }
+
+    /// Bind a previously unbound coordinator without overwriting an existing
+    /// table if another client polls concurrently for a different game.
+    pub(crate) fn bind_game_id(&self, game_id: u64) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        match g.game_id {
+            None => {
+                g.game_id = Some(game_id);
+                self.cv.notify_all();
+                Ok(())
+            }
+            Some(bound) if bound == game_id => Ok(()),
+            Some(bound) => Err(format!(
+                "await_turn game_id={game_id} does not match bound game_id={bound}"
+            )),
+        }
     }
 
     /// Current bound game id, if any.
@@ -185,33 +207,16 @@ impl WakeCoordinator {
         g.outstanding.keys().map(|a| a.label()).collect()
     }
 
-    /// True when `actor` is currently SCHEDULED (by the live `plan_ticks`) for a
-    /// target that `tool` would complete — i.e. it is genuinely this actor's turn
-    /// to call `tool`. The turn gate uses this so an always-on session cannot
-    /// advance game state out of turn (e.g. the Host calling `end_nominations`
-    /// while a player is still mid-nomination), enforcing the "only the scheduled
-    /// actor advances state" invariant.
-    ///
-    /// Deliberately keyed on the recomputed plan, NOT the `outstanding` mailbox:
-    /// `outstanding` is mutable state that any actor's poll can clear (stage-key
-    /// change / mute-skip clear ALL wakes) and that a mid-turn phase change can
-    /// leave stale, so authorizing from it would both spuriously block a
-    /// correctly-scheduled Host action and keep authorizing a stale one after the
-    /// plan moved on (e.g. a fresh nomination). The plan is always current.
+    /// Whether a tool would complete the actor's current scheduled target.
+    /// The harness additionally checks the delivered wake's identity when
+    /// authorizing a host transition in `run_tool`.
     pub fn is_scheduled_for(&self, store: &SharedStore, actor: WakeActor, tool: &str) -> bool {
-        let (game_id, rotation, stall) = {
-            let g = self.inner.lock().unwrap();
-            match g.game_id {
-                Some(id) => (GameId(id), g.rotation, g.stall),
-                None => return false,
-            }
-        };
-        // Coordinator lock released above; safe to take the store lock here.
         let Ok(st) = store.lock() else { return false };
-        let Some(game) = st.get(game_id) else {
+        let g = self.inner.lock().unwrap();
+        let Some(game) = g.game_id.and_then(|id| st.get(GameId(id))) else {
             return false;
         };
-        plan_ticks(game, rotation, stall)
+        live_plan(game, &g)
             .iter()
             .any(|t| target_matches_actor(t, actor) && tool_completes_wake(tool, t))
     }
@@ -253,77 +258,107 @@ impl WakeCoordinator {
         !actors.is_empty() && actors.iter().all(|a| g.waiters.contains_key(a))
     }
 
-    /// After a successful game tool: clear outstanding if this action completes
-    /// the wake, advance discussion/nomination rotation (except directed-reply
-    /// extra wakes), clear `pending_directed_wake` when that wake completes, and
-    /// notify waiters.
-    ///
-    /// Phase-changing tools (`open_nominations`, `end_nominations`, …) also drop
-    /// **all** outstanding wakes so a concurrent seat cannot keep acting on a
-    /// superseded turn after the stage has moved.
-    ///
-    /// Call only after the tool has released the store lock (socket path does).
-    pub fn note_tool_success(&self, store: &SharedStore, actor: WakeActor, tool: &str) {
-        let mut clear_directed = false;
-        {
-            let mut g = self.inner.lock().unwrap();
-            if let Some(env) = g.outstanding.get(&actor).cloned() {
-                if tool_completes_wake(tool, &env.target) {
-                    match &env.target {
+    /// Run a game tool under the caller's store lock, with the wake mailbox
+    /// locked from authorization through completion. Every gated action needs
+    /// a delivered wake for this exact engine wait, still in the live plan.
+    pub(crate) fn run_tool<F>(
+        &self,
+        store: &mut GameStore,
+        game_id: Option<GameId>,
+        actor: Option<WakeActor>,
+        tool: &str,
+        gated: bool,
+        invoke: F,
+    ) -> Result<Value, String>
+    where
+        F: FnOnce(&mut GameStore) -> Result<Value, String>,
+    {
+        let mut g = self.inner.lock().unwrap();
+        let game = game_id
+            .filter(|id| Some(id.0) == g.game_id)
+            .and_then(|id| store.get(id));
+        let completed = game.zip(actor).and_then(|(game, actor)| {
+            g.last_seen.insert(actor, Instant::now());
+            let plan = live_plan(game, &g);
+            let sig = wait_signature(game, g.rotation);
+            g.outstanding
+                .get(&actor)
+                .filter(|env| {
+                    g.stage_key == stage_key_of(game)
+                        && env.wait_sig == sig
+                        && plan_still_contains(&plan, env)
+                        && tool_completes_wake(tool, &env.target)
+                })
+                .map(|env| env.target.clone())
+        });
+        if gated && actor.is_some() && completed.is_none() {
+            return Err(format!(
+                "not your turn: `{tool}` is only legal when it is your scheduled turn. \
+                 Call await_turn and act on the wake it returns."
+            ));
+        }
+
+        let result = invoke(store);
+        if matches!(&result, Ok(v) if v.get("isError").and_then(Value::as_bool) != Some(true)) {
+            if let Some(game) = game_id
+                .filter(|id| Some(id.0) == g.game_id)
+                .and_then(|id| store.get_mut(id))
+            {
+                if let Some(target) = completed {
+                    match target {
                         SchedTarget::Player {
+                            seat,
                             task:
                                 PlayerTask::Discuss {
                                     directed_reply: true,
                                     ..
                                 },
-                            ..
                         } => {
-                            // Extra wake from say.to — does not consume a RR slot.
-                            clear_directed = true;
+                            // A directed say may already have queued the next
+                            // recipient. Only consume the completed recipient.
+                            if game.pending_directed_wake == Some(seat) {
+                                game.pending_directed_wake = None;
+                            }
                         }
                         SchedTarget::Player {
                             task:
                                 PlayerTask::Discuss {
                                     directed_reply: false,
                                     ..
-                                },
+                                }
+                                | PlayerTask::Nominate,
                             ..
                         } => {
                             g.rotation = g.rotation.wrapping_add(1);
-                        }
-                        SchedTarget::Player {
-                            task: PlayerTask::Nominate,
-                            ..
-                        } => {
-                            g.rotation = g.rotation.wrapping_add(1);
-                            // Action-based stall: each completed nominate offer
-                            // (including "Pass." via say) counts toward ending
-                            // the day — wall-clock stall alone is too slow.
-                            g.stall = g.stall.saturating_add(1);
+                            g.stall = 0;
+                            g.last_stall_bump = Some(Instant::now());
                         }
                         _ => {}
                     }
-                    g.outstanding.remove(&actor);
-                }
-            }
-            // Stage transitions invalidate every in-flight wake; agents re-poll
-            // await_turn and get a fresh plan for the new stage.
-            if tool_invalidates_all_wakes(tool) {
-                g.outstanding.clear();
-                g.stall = 0;
-                g.wait_sig = None;
-            }
-        }
-        if clear_directed {
-            if let Some(gid) = self.game_id() {
-                if let Ok(mut st) = store.try_lock() {
-                    if let Some(game) = st.get_mut(GameId(gid)) {
-                        game.pending_directed_wake = None;
+                    if let Some(actor) = actor {
+                        g.outstanding.remove(&actor);
                     }
+                }
+
+                if tool_invalidates_all_wakes(tool) {
+                    g.outstanding.clear();
+                    g.stall = 0;
+                    g.wait_sig = None;
                 }
             }
         }
         self.cv.notify_all();
+        result
+    }
+
+    #[cfg(test)]
+    fn note_tool_success(&self, store: &SharedStore, actor: WakeActor, tool: &str) {
+        let mut st = store.lock().unwrap();
+        let game_id = self.game_id().map(GameId);
+        self.run_tool(&mut st, game_id, Some(actor), tool, false, |_| {
+            Ok(json!({}))
+        })
+        .unwrap();
     }
 
     /// Long-poll until this actor has a wake, the server budget elapses (`idle`),
@@ -353,7 +388,12 @@ impl WakeCoordinator {
                 Deliver::Idle => {
                     let now = Instant::now();
                     if now >= deadline {
-                        let since = guard.outstanding.get(&actor).map(|e| e.seq).unwrap_or(0);
+                        let since = guard
+                            .next_seq
+                            .get(&actor)
+                            .copied()
+                            .unwrap_or(1)
+                            .saturating_sub(1);
                         break json!({
                             "status": "idle",
                             "next_since_seq": since,
@@ -395,13 +435,12 @@ fn try_deliver(
     };
 
     // try_lock: never block on the store while holding the coordinator mutex.
-    // Completing tools hold the store then call note_tool_success (coord) — if we
+    // Completing tools hold the store then enter run_tool (coord) — if we
     // waited here we'd deadlock with that order inverted.
-    let st = match store.try_lock() {
+    let mut st = match store.try_lock() {
         Ok(s) => s,
         Err(std::sync::TryLockError::WouldBlock) => return Deliver::Idle,
         Err(std::sync::TryLockError::Poisoned(_)) => {
-            // Permanent: poisoned mutex stays poisoned — do not invite a hot retry loop.
             return Deliver::Error(json!({
                 "status": "error",
                 "retry": false,
@@ -409,7 +448,7 @@ fn try_deliver(
             }));
         }
     };
-    let Some(game) = st.get(game_id) else {
+    let Some(game) = st.get_mut(game_id) else {
         return Deliver::Idle;
     };
 
@@ -419,131 +458,45 @@ fn try_deliver(
             "status": "game_over",
             "retry": false,
             "winner": winner,
-            "phase": format!("{:?}", game.phase),
+            "phase": game.phase.public_name(),
         }));
     }
 
-    // Stage change resets discussion rotation.
-    let key = stage_key_of(game);
-    if key != guard.stage_key {
-        guard.stage_key = key;
-        guard.rotation = 0;
-        guard.stall = 0;
-        guard.wait_sig = None;
-        guard.last_stall_bump = None;
-        guard.outstanding.clear();
-    }
+    loop {
+        let now = Instant::now();
+        sync_wait(game, guard, now);
 
-    // Stall bump on stable wait signature (wall clock).
-    let sig = wait_signature(game, guard.rotation);
-    let now = Instant::now();
-    if sig.is_some() && sig == guard.wait_sig {
-        let due = guard
-            .last_stall_bump
-            .map(|t| now.duration_since(t) >= Duration::from_secs(STALL_BUMP_SECS))
-            .unwrap_or(true);
-        if due {
+        // Keep timing continuous for the same engine wait, regardless of
+        // how often an agent polls for its already delivered wake.
+        if guard.wait_sig.is_some()
+            && guard
+                .last_stall_bump
+                .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(STALL_BUMP_SECS))
+        {
             guard.stall = guard.stall.saturating_add(1);
             guard.last_stall_bump = Some(now);
         }
-    } else {
-        // Fresh wait (e.g. vote closed → noms idle again): restart the
-        // nominate-offer lap so rotation-based end-of-day doesn't fire
-        // immediately from a pre-vote rotation of 80+.
-        if sig.as_deref().is_some_and(|s| s.starts_with("noms_idle:")) {
-            guard.rotation = 0;
-        }
-        guard.wait_sig = sig;
-        guard.stall = 0;
-        guard.last_stall_bump = Some(now);
-    }
 
-    // Stalled directed wake: drop so round-robin can continue (the plan already
-    // falls through at STALL_ESCALATE).
-    if guard.stall >= crate::harness::scheduler::STALL_ESCALATE
-        && game.pending_directed_wake.is_some()
-    {
-        drop(st);
-        match store.try_lock() {
-            Ok(mut st) => {
-                if let Some(g) = st.get_mut(game_id) {
-                    g.pending_directed_wake = None;
+        if guard.stall >= STALL_ESCALATE {
+            // Only skip discussion/nomination offers here. Night and vote
+            // stalls are handled by their own escalation plans.
+            if let Some(target) = plan_ticks(game, guard.rotation, 0).first() {
+                if skip_offer(game, guard, target, now) {
+                    continue;
                 }
             }
-            // Store busy — soft idle; next poll retries the clear.
-            Err(_) => return Deliver::Idle,
         }
-        guard.stall = 0;
-        guard.wait_sig = None;
-        // Re-enter once without the directed wake so this deliver sees the RR plan.
-        return try_deliver(store, guard, actor, display_name);
-    }
 
-    // Stalled undirected discussion speaker: skip them so a mute / wrong-tool
-    // agent cannot spin redelivery forever.
-    if guard.stall >= crate::harness::scheduler::STALL_ESCALATE
-        && game.pending_directed_wake.is_none()
-        && matches!(
-            game.phase,
-            Phase::Day {
-                stage: crate::game::DayStage::Discussion,
-                ..
-            }
-        )
-    {
-        guard.rotation = guard.rotation.wrapping_add(1);
-        guard.stall = 0;
-        guard.wait_sig = None;
-        guard.outstanding.clear();
-        guard.last_stall_bump = Some(now);
-    }
+        let plan = plan_ticks(game, guard.rotation, guard.stall);
+        let sig = &guard.wait_sig;
+        guard
+            .outstanding
+            .retain(|_, env| &env.wait_sig == sig && plan_still_contains(&plan, env));
 
-    let plan = plan_ticks(game, guard.rotation, guard.stall);
-
-    // Redeliver outstanding if still planned for this actor.
-    if let Some(env) = guard.outstanding.get(&actor).cloned() {
-        if plan_still_contains(&plan, &env) {
-            if env.deliveries >= MAX_WAKE_REDELIVERIES {
-                // Too many redeliveries without a completing tool — skip this
-                // player turn so the table can move on.
-                let directed = matches!(
-                    env.target,
-                    SchedTarget::Player {
-                        task: PlayerTask::Discuss {
-                            directed_reply: true,
-                            ..
-                        },
-                        ..
-                    }
-                );
-                let advances_rr = matches!(
-                    env.target,
-                    SchedTarget::Player {
-                        task: PlayerTask::Discuss {
-                            directed_reply: false,
-                            ..
-                        },
-                        ..
-                    } | SchedTarget::Player {
-                        task: PlayerTask::Nominate,
-                        ..
-                    }
-                );
-                guard.outstanding.remove(&actor);
-                guard.stall = 0;
-                guard.wait_sig = None;
-                if advances_rr {
-                    guard.rotation = guard.rotation.wrapping_add(1);
-                }
-                drop(st);
-                if directed {
-                    if let Ok(mut st) = store.try_lock() {
-                        if let Some(g) = st.get_mut(game_id) {
-                            g.pending_directed_wake = None;
-                        }
-                    }
-                }
-                return try_deliver(store, guard, actor, display_name);
+        if let Some(env) = guard.outstanding.get(&actor).cloned() {
+            if env.deliveries >= MAX_WAKE_REDELIVERIES && skip_offer(game, guard, &env.target, now)
+            {
+                continue;
             }
             let mut env = env;
             env.deliveries = env.deliveries.saturating_add(1);
@@ -555,46 +508,116 @@ fn try_deliver(
                 env.deliveries
             );
             guard.outstanding.insert(actor, env.clone());
-            // Summary only when delivering a wake (idle polls skip O(log) string build).
             let (summary, _) = public_summary(game);
             return Deliver::Wake(wake_json(&env, &summary));
         }
-        guard.outstanding.remove(&actor);
+
+        if let Some(target) = plan
+            .iter()
+            .find(|t| target_matches_actor(t, actor))
+            .cloned()
+        {
+            let (summary, host_hint) = public_summary(game);
+            let next = guard.next_seq.entry(actor).or_insert(1);
+            let seq = *next;
+            *next = next.saturating_add(1);
+            let prompt_text = render_prompt(display_name, game.id.0, &target, &summary, &host_hint);
+            let kind = kind_of(&target);
+            let env = WakeEnvelope {
+                seq,
+                wake_id: format!("w-{}-{seq}", actor.label()),
+                wait_sig: guard.wait_sig.clone(),
+                target,
+                prompt_text,
+                kind,
+                deliveries: 1,
+            };
+            crate::dlog!(
+                "WAKE fresh {} kind={} wake_id={} deliv=1",
+                actor.label(),
+                env.kind,
+                env.wake_id
+            );
+            let out = wake_json(&env, &summary);
+            guard.outstanding.insert(actor, env);
+            return Deliver::Wake(out);
+        }
+
+        return Deliver::Idle;
+    }
+}
+
+/// Refresh stage and wait tracking without advancing the wall clock.
+fn sync_wait(game: &Game, guard: &mut Inner, now: Instant) {
+    let key = stage_key_of(game);
+    if key != guard.stage_key {
+        guard.stage_key = key;
+        guard.rotation = 0;
+        guard.stall = 0;
+        guard.wait_sig = None;
+        guard.last_stall_bump = None;
+        guard.outstanding.clear();
     }
 
-    // Fresh assignment if we are in the plan.
-    if let Some(target) = plan
-        .iter()
-        .find(|t| target_matches_actor(t, actor))
-        .cloned()
-    {
-        let (summary, host_hint) = public_summary(game);
-        let plan_key = plan_key_of(&target);
-        let seq = guard.next_seq;
-        guard.next_seq = guard.next_seq.saturating_add(1);
-        let prompt_text = render_prompt(display_name, game.id.0, &target, &summary, &host_hint);
-        let kind = kind_of(&target);
-        let env = WakeEnvelope {
-            seq,
-            wake_id: format!("w-{}-{}", seq, plan_key),
-            plan_key,
-            target,
-            prompt_text,
-            kind,
-            deliveries: 1,
-        };
-        crate::dlog!(
-            "WAKE fresh {} kind={} wake_id={} deliv=1",
-            actor.label(),
-            env.kind,
-            env.wake_id
-        );
-        let out = wake_json(&env, &summary);
-        guard.outstanding.insert(actor, env);
-        return Deliver::Wake(out);
+    let sig = wait_signature(game, guard.rotation);
+    if sig != guard.wait_sig {
+        if sig.as_deref().is_some_and(|s| s.starts_with("noms_idle:")) {
+            guard.rotation = 0;
+        }
+        guard.wait_sig = sig;
+        guard.stall = 0;
+        guard.last_stall_bump = Some(now);
+        guard.outstanding.clear();
     }
+}
 
-    Deliver::Idle
+/// The current plan may have changed before the next poll updates the
+/// coordinator. Stale rotation/stall must never authorize a new host action.
+fn live_plan(game: &Game, guard: &Inner) -> Vec<SchedTarget> {
+    let same_stage = stage_key_of(game) == guard.stage_key;
+    let rotation = if same_stage { guard.rotation } else { 0 };
+    let sig = wait_signature(game, rotation);
+    let same_wait = same_stage && sig == guard.wait_sig;
+    let stall = if same_wait { guard.stall } else { 0 };
+    let rotation = if !same_wait && sig.as_deref().is_some_and(|s| s.starts_with("noms_idle:")) {
+        0
+    } else {
+        rotation
+    };
+    plan_ticks(game, rotation, stall)
+}
+
+fn skip_offer(game: &mut Game, guard: &mut Inner, target: &SchedTarget, now: Instant) -> bool {
+    match target {
+        SchedTarget::Player {
+            seat,
+            task:
+                PlayerTask::Discuss {
+                    directed_reply: true,
+                    ..
+                },
+        } => {
+            if game.pending_directed_wake == Some(*seat) {
+                game.pending_directed_wake = None;
+            }
+        }
+        SchedTarget::Player {
+            task:
+                PlayerTask::Discuss {
+                    directed_reply: false,
+                    ..
+                }
+                | PlayerTask::Nominate,
+            ..
+        } => {
+            guard.rotation = guard.rotation.wrapping_add(1);
+        }
+        _ => return false,
+    }
+    guard.stall = 0;
+    guard.last_stall_bump = Some(now);
+    guard.outstanding.clear();
+    true
 }
 
 fn target_matches_actor(t: &SchedTarget, actor: WakeActor) -> bool {
@@ -606,22 +629,7 @@ fn target_matches_actor(t: &SchedTarget, actor: WakeActor) -> bool {
 }
 
 fn plan_still_contains(plan: &[SchedTarget], env: &WakeEnvelope) -> bool {
-    plan.iter()
-        .any(|t| plan_key_of(t) == env.plan_key && target_matches_actor(t, actor_of(&env.target)))
-}
-
-fn actor_of(t: &SchedTarget) -> WakeActor {
-    match t {
-        SchedTarget::Host(_) => WakeActor::Host,
-        SchedTarget::Player { seat, .. } => WakeActor::Player(*seat),
-    }
-}
-
-fn plan_key_of(t: &SchedTarget) -> String {
-    match t {
-        SchedTarget::Host(h) => format!("host:{h:?}"),
-        SchedTarget::Player { seat, task } => format!("p{}:{task:?}", seat.0),
-    }
+    plan.contains(&env.target)
 }
 
 fn kind_of(t: &SchedTarget) -> String {
@@ -860,12 +868,270 @@ mod tests {
 
     fn started_store() -> (SharedStore, u64) {
         let mut games = GameStore::new();
-        let created = Game::create(five_names(), 42).unwrap();
+        let created = Game::create_with_salt(five_names(), 42, 0).unwrap();
         let host = created.host_token.clone();
         let mut game = created.game;
         game.start_game(&host, StartOpts::default()).unwrap();
         let id = games.insert(game);
         (Arc::new(Mutex::new(games)), id.0)
+    }
+
+    fn day_store(stage: crate::game::DayStage) -> (SharedStore, u64, WakeCoordinator) {
+        let (store, gid) = started_store();
+        let coord = WakeCoordinator::new();
+        coord.set_game_id(gid);
+        {
+            let mut st = store.lock().unwrap();
+            let game = st.get_mut(GameId(gid)).unwrap();
+            game.phase = Phase::Day { day: 1, stage };
+            game.pending_night = None;
+            game.pending_host = None;
+            for seat in &mut game.seats {
+                seat.alive = true;
+            }
+        }
+        (store, gid, coord)
+    }
+
+    fn poll(store: &SharedStore, coord: &WakeCoordinator, actor: WakeActor) -> Value {
+        coord.await_turn(store, actor, &actor.label(), Duration::ZERO)
+    }
+
+    fn elapse_stall_tick(coord: &WakeCoordinator) {
+        coord.inner.lock().unwrap().last_stall_bump =
+            Some(Instant::now() - Duration::from_secs(STALL_BUMP_SECS));
+    }
+
+    #[test]
+    fn idle_nominations_advance_past_disconnected_seats_and_mixed_passes() {
+        let (store, _, coord) = day_store(crate::game::DayStage::Nominations);
+        assert_eq!(poll(&store, &coord, WakeActor::Host)["status"], "idle");
+        // Nobody polls for P0. Each timeout interval still counts toward their
+        // turn, and only P0's offer expires at the threshold.
+        for _ in 0..STALL_ESCALATE {
+            elapse_stall_tick(&coord);
+            assert_eq!(poll(&store, &coord, WakeActor::Host)["status"], "idle");
+        }
+        assert_eq!(coord.rotation(), 1);
+        for seat in 1..5 {
+            let actor = WakeActor::Player(SeatId(seat));
+            assert_eq!(poll(&store, &coord, actor)["kind"], "nominate");
+            if seat == 2 {
+                // A different disconnected seat times out after the first
+                // live player has declined.
+                for _ in 0..STALL_ESCALATE {
+                    elapse_stall_tick(&coord);
+                    assert_eq!(poll(&store, &coord, WakeActor::Host)["status"], "idle");
+                }
+            } else {
+                coord.note_tool_success(&store, actor, "say");
+            }
+            assert_eq!(coord.rotation(), usize::from(seat) + 1);
+        }
+        assert_eq!(
+            poll(&store, &coord, WakeActor::Host)["kind"],
+            "host_end_day"
+        );
+    }
+
+    #[test]
+    fn rapid_redeliveries_cannot_restart_night_fallback_timer() {
+        let (store, gid) = started_store();
+        let coord = WakeCoordinator::new();
+        coord.set_game_id(gid);
+        {
+            let mut st = store.lock().unwrap();
+            let game = st.get_mut(GameId(gid)).unwrap();
+            game.pending_host = None;
+            game.pending_night = Some(crate::game::PendingWake {
+                step: crate::game::NightStep::Poisoner { seat: SeatId(0) },
+                seat: SeatId(0),
+                schema: crate::game::ChoiceSchema::Ack,
+                prompt: "poison".into(),
+            });
+        }
+        let actor = WakeActor::Player(SeatId(0));
+        let first = poll(&store, &coord, actor);
+        for tick in 1..=STALL_ESCALATE {
+            // Spin past the redelivery cap each time, including after a stall
+            // tick. The same engine wait must keep the same wall-clock budget.
+            for _ in 0..(MAX_WAKE_REDELIVERIES * 2) {
+                assert_eq!(poll(&store, &coord, actor)["wake_id"], first["wake_id"]);
+            }
+            elapse_stall_tick(&coord);
+            let host = poll(&store, &coord, WakeActor::Host);
+            assert_eq!(coord.stall(), tick);
+            if tick == STALL_ESCALATE {
+                assert_eq!(host["kind"], "host_skip_stuck");
+            }
+        }
+    }
+
+    #[test]
+    fn rapid_vote_redeliveries_preserve_elapsed_stall() {
+        let (store, gid, coord) = day_store(crate::game::DayStage::Nominations);
+        {
+            let mut st = store.lock().unwrap();
+            st.get_mut(GameId(gid)).unwrap().current_nomination =
+                Some(crate::game::OpenNomination {
+                    by: SeatId(0),
+                    target: SeatId(1),
+                    votes: vec![(SeatId(0), true)],
+                    passes: vec![],
+                });
+        }
+        for (tick, seat) in [2, 3, 4, 1].into_iter().enumerate() {
+            let actor = WakeActor::Player(SeatId(seat));
+            let first = poll(&store, &coord, actor);
+            assert_eq!(first["kind"], "vote");
+            // Old logic reset stall on cap, moving back to the first voter.
+            for _ in 0..(MAX_WAKE_REDELIVERIES * 2) {
+                assert_eq!(poll(&store, &coord, actor)["wake_id"], first["wake_id"]);
+            }
+            assert_eq!(coord.stall(), tick);
+            elapse_stall_tick(&coord);
+        }
+        assert_eq!(
+            poll(&store, &coord, WakeActor::Host)["kind"],
+            "host_close_vote"
+        );
+    }
+
+    #[test]
+    fn host_fallback_cannot_skip_a_new_engine_wait() {
+        let (store, gid) = started_store();
+        let coord = WakeCoordinator::new();
+        coord.set_game_id(gid);
+        {
+            let mut st = store.lock().unwrap();
+            let game = st.get_mut(GameId(gid)).unwrap();
+            game.pending_host = None;
+            game.pending_night = Some(crate::game::PendingWake {
+                step: crate::game::NightStep::Poisoner { seat: SeatId(0) },
+                seat: SeatId(0),
+                schema: crate::game::ChoiceSchema::Ack,
+                prompt: "poison".into(),
+            });
+        }
+        poll(&store, &coord, WakeActor::Host);
+        for _ in 0..STALL_ESCALATE {
+            elapse_stall_tick(&coord);
+            poll(&store, &coord, WakeActor::Host);
+        }
+        assert!(coord.has_outstanding(WakeActor::Host));
+        // The old seat recovered before the fallback RPC acquired the store.
+        // Even if the next wake happens to use the same seat and prompt, the
+        // cursor identifies a different engine step.
+        let mut st = store.lock().unwrap();
+        st.get_mut(GameId(gid)).unwrap().phase = Phase::FirstNight { cursor: 99 };
+        let result = coord.run_tool(
+            &mut st,
+            Some(GameId(gid)),
+            Some(WakeActor::Host),
+            "skip_night_action",
+            true,
+            |_| panic!("stale skip reached the engine"),
+        );
+        assert!(result.unwrap_err().contains("not your turn"));
+    }
+
+    #[test]
+    fn directed_reply_chains_preserve_the_next_recipient() {
+        let (store, gid, coord) = day_store(crate::game::DayStage::Discussion);
+        for (seat, to) in [(0, Some(1)), (1, Some(2)), (2, None)] {
+            let actor = WakeActor::Player(SeatId(seat));
+            assert_eq!(poll(&store, &coord, actor)["kind"], "discuss");
+            let mut st = store.lock().unwrap();
+            coord
+                .run_tool(
+                    &mut st,
+                    Some(GameId(gid)),
+                    Some(actor),
+                    "say",
+                    false,
+                    |st| {
+                        st.get_mut(GameId(gid))
+                            .unwrap()
+                            .say(SeatId(seat), "Public reply".into(), to.map(SeatId))
+                            .unwrap();
+                        Ok(json!({}))
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                st.get(GameId(gid)).unwrap().pending_directed_wake,
+                to.map(SeatId)
+            );
+            assert_eq!(
+                coord.rotation(),
+                1,
+                "only the ordinary speaker consumes a rotation slot"
+            );
+        }
+        assert_eq!(
+            poll(&store, &coord, WakeActor::Player(SeatId(1)))["kind"],
+            "discuss"
+        );
+    }
+
+    #[test]
+    fn wake_sequence_only_counts_the_recipient_wakes() {
+        let (store, _, coord) = day_store(crate::game::DayStage::Discussion);
+        for seat in 0..5 {
+            let actor = WakeActor::Player(SeatId(seat));
+            let wake = poll(&store, &coord, actor);
+            assert_eq!(wake["seq"], 1);
+            coord.note_tool_success(&store, actor, "say");
+        }
+        let actor = WakeActor::Player(SeatId(0));
+        let wake = poll(&store, &coord, actor);
+        assert_eq!(wake["seq"], 2);
+        assert_eq!(wake["wake_id"], poll(&store, &coord, actor)["wake_id"]);
+    }
+
+    #[test]
+    fn submitted_targets_reach_only_the_host_prompt() {
+        use crate::game::{NightInfoPayload, NightStep, PendingHostDecision};
+        let (store, gid) = started_store();
+        let coord = WakeCoordinator::new();
+        coord.set_game_id(gid);
+        {
+            let mut st = store.lock().unwrap();
+            let game = st.get_mut(GameId(gid)).unwrap();
+            game.phase = Phase::FirstNight { cursor: 8 };
+            game.pending_night = None;
+            game.pending_host = Some(PendingHostDecision::NightInfo {
+                seat: SeatId(0),
+                step: NightStep::FortuneTeller { seat: SeatId(0) },
+                ability: "Fortune Teller".into(),
+                reason: "registration".into(),
+                payload: Some(NightInfoPayload::PickTwo {
+                    a: SeatId(1),
+                    b: SeatId(3),
+                }),
+            });
+        }
+        let wake = poll(&store, &coord, WakeActor::Host);
+        assert!(wake["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("target seats 1 and 3"));
+        assert!(!wake["public_summary"]
+            .as_str()
+            .unwrap()
+            .contains("target seats"));
+        assert_eq!(
+            poll(&store, &coord, WakeActor::Player(SeatId(2)))["status"],
+            "idle"
+        );
+    }
+
+    #[test]
+    fn public_wake_summary_omits_night_cursor() {
+        let (store, gid) = started_store();
+        let st = store.lock().unwrap();
+        let (summary, _) = public_summary(st.get(GameId(gid)).unwrap());
+        assert!(!summary.contains("cursor"), "{summary}");
     }
 
     #[test]
@@ -1384,8 +1650,8 @@ mod tests {
             )
         });
 
-        // Concurrent note_tool while store is held by blocker — try_lock path
-        // must not hang waiting on the store (directed-wake clear is best-effort).
+        // Concurrent completion waits for the store safely; the poll above
+        // must still return without waiting on that lock.
         thread::sleep(Duration::from_millis(30));
         coord.note_tool_success(&store, WakeActor::Player(SeatId(0)), "say");
         // TUI-style: hold store then read coordinator (would deadlock if await blocked).
