@@ -46,8 +46,7 @@ def main() -> None:
                 f"cross-script agree {backend!r}/{model!r}",
             )
 
-    # Corpus regression: the committed corpus predates #69 (no `backend` field, or
-    # "grok"), so every node_key equals the bare model — the leaderboard is unchanged.
+    # Legacy and Grok records share a bare key. Other backends stay distinct.
     corpus = Path(__file__).parent.parent / "botc-results.jsonl"
     if corpus.is_file():
         rows = 0
@@ -62,11 +61,13 @@ def main() -> None:
                 model = (s.get("model") or "").strip()
                 if model:
                     rows += 1
+                    backend = (s.get("backend") or "").strip()
+                    expected = model if backend in ("", "grok") else f"{backend}:{model}"
                     check(
-                        rate_key(s.get("backend"), model) == model,
-                        f"legacy corpus row must stay bare: {model!r} backend={s.get('backend')!r}",
+                        rate_key(backend, model) == alias_key(backend, model) == expected,
+                        f"wrong corpus key for {model!r} backend={backend!r}, expected {expected!r}",
                     )
-        print(f"OK: node_key golden + corpus regression ({rows} legacy seat rows unchanged)")
+        print(f"OK: node_key golden + corpus regression ({rows} seat rows checked)")
     else:
         print("OK: node_key golden (no corpus file to regress)")
 
