@@ -1,6 +1,7 @@
 //! OpenRouter's public chat catalog and authenticated text completions.
 
 use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
 use ureq::Agent;
 
@@ -15,9 +16,10 @@ fn client(timeout_secs: u64) -> Agent {
         .into()
 }
 
-// Provider bodies can echo private messages. Only return local diagnostics.
-fn response(res: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value, String> {
-    let mut res = res.map_err(|err| match err {
+type Reply = ureq::http::Response<ureq::Body>;
+
+fn checked(res: Result<Reply, ureq::Error>) -> Result<Reply, String> {
+    let res = res.map_err(|err| match err {
         ureq::Error::StatusCode(code) => status_error(code),
         ureq::Error::Timeout(_) => "OpenRouter request timed out".into(),
         _ => "OpenRouter connection failed".into(),
@@ -25,18 +27,31 @@ fn response(res: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Resul
     if !res.status().is_success() {
         return Err(status_error(res.status().as_u16()));
     }
+    Ok(res)
+}
+
+fn response(mut res: Reply) -> Result<Value, String> {
     let body: Value = res
         .body_mut()
         .read_json()
         .map_err(|_| "Invalid OpenRouter response")?;
-    if !body["error"].is_null() || !body["choices"][0]["error"].is_null() {
+    validate(&body)?;
+    Ok(body)
+}
+
+// Provider errors can echo private messages. Only return local diagnostics.
+fn validate(body: &Value) -> Result<(), String> {
+    if !body["error"].is_null()
+        || !body["choices"][0]["error"].is_null()
+        || body["choices"][0]["finish_reason"] == "error"
+    {
         return Err(body["error"]["code"]
             .as_u64()
             .and_then(|n| u16::try_from(n).ok())
             .map(status_error)
             .unwrap_or_else(|| "OpenRouter provider error".into()));
     }
-    Ok(body)
+    Ok(())
 }
 
 fn status_error(code: u16) -> String {
@@ -53,7 +68,7 @@ fn status_error(code: u16) -> String {
 }
 
 pub fn list_models() -> Result<Vec<String>, String> {
-    let body = response(client(15).get(format!("{API}/models")).call())?;
+    let body = response(checked(client(15).get(format!("{API}/models")).call())?)?;
     catalog(&body)
 }
 
@@ -74,8 +89,15 @@ fn catalog(body: &Value) -> Result<Vec<String>, String> {
     Ok(ids)
 }
 
-pub fn chat(model: &str, api_key: &str, messages: &[Value]) -> Result<Value, String> {
-    complete(&client(110), API, model, api_key, messages)
+pub type OnDelta<'a> = dyn FnMut(&str, &str) -> Result<(), String> + 'a;
+
+pub fn chat(
+    model: &str,
+    api_key: &str,
+    messages: &[Value],
+    on_delta: &mut OnDelta<'_>,
+) -> Result<Value, String> {
+    complete(&client(110), API, model, api_key, messages, on_delta)
 }
 
 fn complete(
@@ -84,6 +106,7 @@ fn complete(
     model: &str,
     api_key: &str,
     messages: &[Value],
+    on_delta: &mut OnDelta<'_>,
 ) -> Result<Value, String> {
     if api_key.trim().is_empty() {
         return Err("Set OPENROUTER_API_KEY to use OpenRouter".into());
@@ -92,12 +115,58 @@ fn complete(
         return Err("Select an OpenRouter model".into());
     }
     // Plain chat also works on endpoints without native function calling.
-    response(
+    let mut res = checked(
         agent
             .post(format!("{base}/chat/completions"))
             .header("Authorization", format!("Bearer {}", api_key.trim()))
-            .send_json(json!({"model": model, "messages": messages})),
-    )
+            .send_json(json!({"model": model, "messages": messages, "stream": true})),
+    )?;
+    if res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.starts_with("text/event-stream"))
+    {
+        return read_stream(res.body_mut().as_reader(), on_delta);
+    }
+    let body = response(res)?;
+    display(&body["choices"][0]["message"], on_delta)?;
+    Ok(body)
+}
+
+fn display(message: &Value, on_delta: &mut OnDelta<'_>) -> Result<(), String> {
+    for (field, kind) in [("reasoning", "thought"), ("content", "delta")] {
+        if let Some(text) = message[field].as_str().filter(|s| !s.is_empty()) {
+            on_delta(kind, text)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_stream(reader: impl Read, on_delta: &mut OnDelta<'_>) -> Result<Value, String> {
+    let mut content = String::new();
+    let mut usage = Value::Null;
+    for line in BufReader::new(reader.take(10 * 1024 * 1024)).lines() {
+        let line = line.map_err(|_| "OpenRouter stream interrupted")?;
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data == "[DONE]" {
+            return Ok(json!({"choices":[{"message":{"content":content}}], "usage":usage}));
+        }
+        let chunk: Value =
+            serde_json::from_str(data).map_err(|_| "Invalid OpenRouter stream event")?;
+        validate(&chunk)?;
+        let delta = &chunk["choices"][0]["delta"];
+        display(delta, on_delta)?;
+        if let Some(text) = delta["content"].as_str() {
+            content.push_str(text);
+        }
+        if chunk["usage"].is_object() {
+            usage = chunk["usage"].clone();
+        }
+    }
+    Err("Incomplete OpenRouter stream".into())
 }
 
 #[cfg(test)]
@@ -112,6 +181,68 @@ mod tests {
             {"id":""},{"id":"bad\nvalue"},{}]});
         assert_eq!(catalog(&body).unwrap(), ["b/a", "lab/model:free"]);
         assert!(catalog(&json!({"data":[]})).is_err());
+    }
+
+    #[test]
+    fn stream_displays_deltas_before_completion_and_keeps_usage() {
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            writer
+                .write_all(
+                    br#": keepalive
+
+data: {"choices":[{"delta":{"reasoning":"consider"}}]}
+
+data: {"choices":[{"delta":{"content":"hel"}}]}
+
+"#,
+                )
+                .unwrap();
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            writer
+                .write_all(
+                    br#"data: {"choices":[{"delta":{"content":"lo"}}]}
+
+data: {"choices":[],"usage":{"total_tokens":21}}
+
+data: [DONE]
+
+"#,
+                )
+                .unwrap();
+        });
+        let mut events = Vec::new();
+        let result = read_stream(reader, &mut |kind, text| {
+            events.push((kind.to_owned(), text.to_owned()));
+            if text == "hel" {
+                tx.send(()).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            json!(events),
+            json!([["thought", "consider"], ["delta", "hel"], ["delta", "lo"]])
+        );
+        assert_eq!(result["choices"][0]["message"]["content"], "hello");
+        assert_eq!(result["usage"]["total_tokens"], 21);
+    }
+
+    #[test]
+    fn incomplete_or_failed_streams_never_return_an_action() {
+        for end in [
+            "",
+            "data: invalid\n",
+            "data: {\"error\":{\"message\":\"private\"}}\n\ndata: [DONE]\n",
+        ] {
+            let stream = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}}}}]}}\n\n{end}"
+            );
+            let error = read_stream(stream.as_bytes(), &mut |_, _| Ok(())).unwrap_err();
+            assert!(!error.contains("private"));
+        }
     }
 
     fn mock_reply(status: u16, body: Value) -> Result<Value, String> {
@@ -141,7 +272,7 @@ mod tests {
                 .unwrap();
             let mut data = vec![0; size];
             request.read_exact(&mut data).unwrap();
-            let expected = json!({"model":"lab/future-model:free","messages":[{"role":"user","content":"test"}]});
+            let expected = json!({"stream":true,"model":"lab/future-model:free","messages":[{"role":"user","content":"test"}]});
             assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(), expected);
             let body = body.to_string();
             write!(stream, "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -157,6 +288,7 @@ mod tests {
             "lab/future-model:free",
             "test-key",
             &[json!({"role":"user","content":"test"})],
+            &mut |_, _| Ok(()),
         );
         server.join().unwrap();
         result

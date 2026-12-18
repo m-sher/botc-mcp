@@ -38,9 +38,12 @@ pub(super) fn run(
         .ok_or("OPENROUTER_API_KEY is required")?;
     let mut call =
         |name: &str, arguments: Value| proxy_call(client, token, game_id, is_host, name, arguments);
-    let mut complete = |messages: &[Value]| {
+    let mut complete = |messages: &[Value], out: &mut dyn Write| {
         // Keep credentials out of process diagnostics.
-        openrouter::chat(model, &api_key, messages).map_err(|error| {
+        openrouter::chat(model, &api_key, messages, &mut |kind, text| {
+            emit(out, json!({"type":kind, "text":text}))
+        })
+        .map_err(|error| {
             error
                 .replace(&api_key, "[redacted]")
                 .replace(token, "[redacted]")
@@ -170,7 +173,7 @@ fn system_prompt(is_host: bool, kickoff: &str, tools: &[Value]) -> String {
     )
 }
 
-fn emit(output: &mut impl Write, record: Value) -> Result<(), String> {
+fn emit(output: &mut dyn Write, record: Value) -> Result<(), String> {
     writeln!(output, "{record}")
         .and_then(|_| output.flush())
         .map_err(|_| "could not write stream event".into())
@@ -236,7 +239,7 @@ fn game_loop(
     is_host: bool,
     kickoff: &str,
     call: &mut impl FnMut(&str, Value) -> Result<Value, String>,
-    complete: &mut impl FnMut(&[Value]) -> Result<Value, String>,
+    complete: &mut impl FnMut(&[Value], &mut dyn Write) -> Result<Value, String>,
     output: &mut impl Write,
 ) -> Result<(), String> {
     let tools = tool_descriptors(is_host);
@@ -247,6 +250,7 @@ fn game_loop(
     let mut prior_wake = Value::Null;
     let mut repeats = 0;
     let mut await_failures = 0;
+    emit(output, json!({"type":"status","text":"Waiting for turn"}))?;
     loop {
         let wake = match call("await_turn", json!({})) {
             Ok(wake) => {
@@ -319,7 +323,11 @@ fn game_loop(
                 json!({"role":"system","content":system}),
                 json!({"role":"user","content":user}),
             ];
-            let response = complete(&messages)?;
+            emit(
+                output,
+                json!({"type":"status", "text":format!("Requesting action · {kind}")}),
+            )?;
+            let response = complete(&messages, output)?;
             emit(output, json!({"type":"usage", "usage":response["usage"]}))?;
             let content = response["choices"][0]["message"]["content"]
                 .as_str()
@@ -327,6 +335,10 @@ fn game_loop(
             let action = match action(content) {
                 Ok(action) => action,
                 Err(error) => {
+                    emit(
+                        output,
+                        json!({"type":"status","text":"Invalid action format"}),
+                    )?;
                     remember(&mut history, json!({"error":error}));
                     invalid += 1;
                     if invalid >= MAX_INVALID {
@@ -363,11 +375,13 @@ fn game_loop(
             if success {
                 invalid = 0;
             } else {
+                emit(output, json!({"type":"status","text":"Tool call rejected"}))?;
                 invalid += 1;
                 if invalid >= MAX_INVALID {
                     break;
                 }
             }
         }
+        emit(output, json!({"type":"status","text":"Waiting for turn"}))?;
     }
 }

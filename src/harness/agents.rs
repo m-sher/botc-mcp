@@ -1858,13 +1858,18 @@ fn apply_openrouter_stream_event(log: &Mutex<Vec<LogLine>>, line: &str) {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return;
     };
-    if v.get("type").and_then(Value::as_str) == Some("text") {
-        if let Some(text) = v.get("text").and_then(Value::as_str) {
-            let mut guard = log.lock().unwrap();
+    let mut guard = log.lock().unwrap();
+    let text = v["text"].as_str().unwrap_or_default();
+    match v["type"].as_str() {
+        Some("delta") => append_chunk(&mut guard, LineKind::Text, text),
+        Some("thought") => append_chunk(&mut guard, LineKind::Thought, text),
+        Some("status") => push_full_line(&mut guard, LineKind::System, text.to_string()),
+        Some("text") => {
             for line in text.lines() {
                 push_full_line(&mut guard, LineKind::Text, line.to_string());
             }
         }
+        _ => {}
     }
 }
 
@@ -2042,6 +2047,32 @@ mod tests {
         assert!(
             parse_usage_for(Backend::OpenRouter, r#"{"type":"text","text":"hello"}"#).is_none()
         );
+    }
+
+    #[test]
+    fn openrouter_deltas_coalesce_within_each_request() {
+        let log = Mutex::new(Vec::new());
+        for (kind, text) in [
+            ("status", "start"),
+            ("thought", "note"),
+            ("delta", "hel"),
+            ("delta", "lo"),
+            ("status", "next"),
+            ("delta", "world"),
+        ] {
+            apply_event_for(
+                Backend::OpenRouter,
+                &log,
+                &serde_json::json!({"type":kind,"text":text}).to_string(),
+            );
+        }
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 5);
+        assert_eq!(log[0].kind, LineKind::System);
+        assert_eq!(log[1].kind, LineKind::Thought);
+        assert_eq!(log[2].kind, LineKind::Text);
+        assert_eq!(log[2].text, "hello");
+        assert_eq!(log[4].text, "world");
     }
 
     #[test]

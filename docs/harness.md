@@ -133,7 +133,7 @@ Team colours match setup (Townsfolk green, Outsider yellow, Minion/Demon red). B
 
 **Action feed (center).** Always the action feed — no grimoire toggle. Every agent tool RPC, newest last, colour-coded by caller. **Game actions** highlighted (`▶` + cyan summary); info reads dimmed; errors red. **`f`** filters to game-only. **`say` / `st_announce`** show the full quote. **Click** a row to expand args/result.
 
-**Stream pane.** The CLI agents stream text and reasoning as available. The OpenRouter runner reports session status and token counts. See the action feed for its tool calls.
+**Stream pane.** OpenRouter shows a request notice, then streams the model’s JSON action and any reasoning the provider sends. Providers that return a single response show the whole action at once. The action feed shows which calls reached the engine.
 Model thinking is **collapsed by default** (a one-line `· thinking… N line(s) …` stand-in) so
 you see game-facing output first; **`h`** or **left-click the stream** expands that agent's
 full thinking; again collapses. Expansion is **per agent**; the title shows `·think▾`/`·think▸`.

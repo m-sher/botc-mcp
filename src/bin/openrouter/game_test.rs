@@ -68,7 +68,7 @@ fn scripted_openrouter_table_plays_through_the_socket_to_a_win() {
             let mut turns = 0;
             let mut nominated = false;
             let mut opened = false;
-            let mut complete = |messages: &[Value]| {
+            let mut complete = |messages: &[Value], _: &mut dyn Write| {
                 turns += 1;
                 assert!(turns <= 12);
                 let context = json!(messages).to_string();

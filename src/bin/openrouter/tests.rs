@@ -59,7 +59,7 @@ fn awake_actions_use_only_allowed_tools_and_retain_private_context() {
         }
     };
     let mut count = 0;
-    let mut complete = |messages: &[Value]| {
+    let mut complete = |messages: &[Value], _: &mut dyn Write| {
         let user = messages[1]["content"].as_str().unwrap();
         assert!(user.contains("1 evil neighbor"));
         assert!(user.contains("Empath role sheet"));
@@ -112,12 +112,13 @@ fn awake_actions_use_only_allowed_tools_and_retain_private_context() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(events.len(), 5);
-    assert_eq!(
-        events[0],
-        json!({"type":"usage","usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})
-    );
-    assert_eq!(events[4]["type"], "text");
+    let usage: Vec<_> = events.iter().filter(|e| e["type"] == "usage").collect();
+    assert_eq!(usage.len(), 4);
+    assert_eq!(usage[0]["usage"]["total_tokens"], 15);
+    assert_eq!(events[0]["text"], "Waiting for turn");
+    assert!(events.iter().any(|e| e["text"] == "Invalid action format"));
+    assert!(events.iter().any(|e| e["text"] == "Tool call rejected"));
+    assert_eq!(events.last().unwrap()["type"], "text");
 }
 
 #[test]
@@ -129,13 +130,15 @@ fn fatal_api_error_stops_without_retry() {
             Ok(json!({}))
         }
     };
-    let mut complete = |_: &[Value]| Err("API failure".into());
+    let mut complete = |_: &[Value], _: &mut dyn Write| Err("API failure".into());
     let mut output = Vec::new();
     assert_eq!(
         game_loop(false, "", &mut call, &mut complete, &mut output),
         Err("API failure".into())
     );
-    assert!(output.is_empty());
+    let output = String::from_utf8(output).unwrap();
+    assert_eq!(output.matches("Requesting action").count(), 1);
+    assert!(!output.contains("usage"));
 }
 
 #[test]
@@ -148,7 +151,7 @@ fn repeated_invalid_responses_are_bounded() {
         }
     };
     let mut count = 0;
-    let mut complete = |_: &[Value]| {
+    let mut complete = |_: &[Value], _: &mut dyn Write| {
         count += 1;
         Ok(completion("invalid"))
     };
