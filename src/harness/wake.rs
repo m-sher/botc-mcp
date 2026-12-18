@@ -786,7 +786,7 @@ fn stage_key_of(game: &Game) -> String {
     }
 }
 
-fn fmt_public_event(e: &crate::comms::PublicEvent) -> String {
+pub(crate) fn fmt_public_event(e: &crate::comms::PublicEvent) -> String {
     use crate::comms::PublicEvent::*;
     // Each event MUST be a single line: the snapshot lists one event per line.
     let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");

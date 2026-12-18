@@ -35,6 +35,8 @@ use crate::mcp_server::{self, SharedStore};
 use crate::roles::{Character, CharacterType};
 use crate::tools;
 
+mod setup;
+mod table;
 mod ui;
 use ui::{draw, panel};
 
@@ -75,6 +77,12 @@ impl ModelPicker {
             .filter(|m| m.to_ascii_lowercase().contains(&query))
             .map(String::as_str)
             .collect()
+    }
+
+    fn highlighted(&self, matches: &[&str]) -> usize {
+        self.selected
+            .or_else(|| matches.iter().position(|id| *id == self.query.trim()))
+            .unwrap_or(0)
     }
 
     fn choice(&self, models: &[String]) -> Option<String> {
@@ -126,6 +134,7 @@ fn openrouter_presets(model: &str, models: &str) -> Vec<String> {
 enum View {
     #[default]
     Overview,
+    Split,
     Board,
     Feed,
     Stream,
@@ -137,7 +146,12 @@ struct App {
     help_scroll: u16,
     confirm_quit: bool,
     discovery_note: String,
-    setup_hits: Vec<(Rect, usize)>,
+    buttons: Vec<(Rect, ui::Action)>,
+    story_scroll: usize,
+    story_area: Rect,
+    story_height: usize,
+    follow: bool,
+    reason_menu: bool,
     board_scroll: Option<usize>,
     board_start: usize,
     focus: Focus,
@@ -177,10 +191,8 @@ struct App {
     scroll_from_bottom: usize,
     /// Thinking visibility persists independently for each agent.
     thinking_expanded: HashSet<usize>,
-    /// Last drawn hit targets for mouse (board / stream / feed).
     hit_agents: Rect,
     hit_stream: Rect,
-    /// Hit target of the action-feed pane.
     hit_feed: Rect,
     /// seq of the feed entry rendered on each visible feed row (for click-expand).
     feed_rows: Vec<Option<u64>>,
@@ -190,8 +202,7 @@ struct App {
     action_log: Arc<ActionLog>,
     /// Only visible agent rows have click targets.
     board_agent_rows: Vec<Option<usize>>,
-    /// Scheduled seats can differ from agents still working on an earlier turn.
-    last_targets: Vec<String>,
+    started_at: Option<Instant>,
     /// Rows scrolled up from the tail of the action feed (0 = live).
     feed_scroll: usize,
     /// Which actions the feed shows (all vs game-only).
@@ -258,7 +269,12 @@ impl App {
             help_scroll: 0,
             confirm_quit: false,
             discovery_note: models_note,
-            setup_hits: Vec::new(),
+            buttons: Vec::new(),
+            story_scroll: 0,
+            story_area: Rect::default(),
+            story_height: 0,
+            follow: false,
+            reason_menu: false,
             board_scroll: None,
             board_start: 0,
             player_count,
@@ -269,7 +285,7 @@ impl App {
             catalog_loaded: false,
             catalog_note: "Open model picker to fetch the live catalog.".into(),
             setup_roles: Vec::new(),
-            setup_row: 0,
+            setup_row: 1,
             selected_agent: 0,
             status,
             store: mcp_server::new_shared_store(),
@@ -292,7 +308,7 @@ impl App {
             feed_expanded: HashSet::new(),
             action_log: Arc::new(ActionLog::default()),
             board_agent_rows: Vec::new(),
-            last_targets: Vec::new(),
+            started_at: None,
             feed_scroll: 0,
             feed_filter: FeedFilter::All,
             run_id: uuid::Uuid::new_v4().to_string(),
@@ -504,7 +520,28 @@ impl App {
     }
 
     fn on_mouse(&mut self, m: MouseEvent) {
-        if self.confirm_quit || self.model_picker.is_some() {
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            if let Some((_, action)) = self
+                .buttons
+                .iter()
+                .rev()
+                .find(|(rect, _)| point_in_rect(*rect, m.column, m.row))
+                .copied()
+            {
+                self.buttons.clear();
+                self.activate(action);
+                return;
+            }
+        }
+        if self.model_picker.is_some() {
+            match m.kind {
+                MouseEventKind::ScrollUp => self.on_model_picker_key(KeyCode::Up),
+                MouseEventKind::ScrollDown => self.on_model_picker_key(KeyCode::Down),
+                _ => {}
+            }
+            return;
+        }
+        if self.confirm_quit || self.reason_menu {
             return;
         }
         if self.help {
@@ -519,15 +556,6 @@ impl App {
         let y = m.row;
         if self.focus == Focus::Setup {
             match m.kind {
-                MouseEventKind::Down(MouseButton::Left) => {
-                    if let Some((_, row)) = self
-                        .setup_hits
-                        .iter()
-                        .find(|(r, _)| point_in_rect(*r, x, y))
-                    {
-                        self.setup_row = *row;
-                    }
-                }
                 MouseEventKind::ScrollUp => self.on_key(KeyCode::Up),
                 MouseEventKind::ScrollDown => self.on_key(KeyCode::Down),
                 _ => {}
@@ -535,6 +563,12 @@ impl App {
             return;
         }
         match m.kind {
+            MouseEventKind::ScrollUp if point_in_rect(self.story_area, x, y) => {
+                self.story_scroll = self.story_scroll.saturating_add(3)
+            }
+            MouseEventKind::ScrollDown if point_in_rect(self.story_area, x, y) => {
+                self.story_scroll = self.story_scroll.saturating_sub(3)
+            }
             MouseEventKind::ScrollUp if point_in_rect(self.hit_agents, x, y) => {
                 self.scroll_board(-3)
             }
@@ -554,12 +588,12 @@ impl App {
             MouseEventKind::ScrollDown if point_in_rect(self.hit_feed, x, y) => {
                 self.feed_scroll = self.feed_scroll.saturating_sub(3);
             }
-            // Left click: select agent (board row), expand a feed action, or toggle thinking.
             MouseEventKind::Down(MouseButton::Left) => {
                 if point_in_rect(self.hit_agents, x, y) && y > self.hit_agents.y {
                     // Row under the top border → board_agent_rows mapping (multi-line board).
                     let inner_y = y.saturating_sub(self.hit_agents.y.saturating_add(1)) as usize;
                     if let Some(Some(idx)) = self.board_agent_rows.get(inner_y).copied() {
+                        self.follow = false;
                         self.selected_agent = idx;
                         self.scroll_from_bottom = 0;
                         self.status.clear();
@@ -623,6 +657,10 @@ impl App {
 
     fn open_model_picker(&mut self) {
         self.model_picker = Some(ModelPicker::default());
+        self.status.clear();
+        if self.seat_choices[self.setup_row - 1].backend != Backend::OpenRouter {
+            return;
+        }
         if self.catalog_loaded || self.catalog_request.is_some() {
             return;
         }
@@ -664,44 +702,62 @@ impl App {
     }
 
     fn on_model_picker_key(&mut self, code: KeyCode) {
+        let backend = self.seat_choices[self.setup_row - 1].backend;
+        let models = self.cfg.models_for(backend);
         let Some(picker) = &mut self.model_picker else {
             return;
         };
         match code {
-            KeyCode::Esc => self.model_picker = None,
+            KeyCode::Esc => {
+                self.model_picker = None;
+                self.status.clear();
+            }
             KeyCode::Enter | KeyCode::Tab => {
-                let model = if code == KeyCode::Tab {
+                let model = if code == KeyCode::Tab && backend == Backend::OpenRouter {
                     let id = picker.query.trim();
                     valid_openrouter_id(id).then(|| id.to_string())
                 } else {
-                    picker.choice(&self.cfg.openrouter_models)
+                    picker
+                        .choice(models)
+                        .filter(|m| backend == Backend::OpenRouter || models.contains(m))
+                        .or_else(|| picker.matches(models).first().map(|m| m.to_string()))
                 };
                 if let Some(model) = model {
-                    if !self.cfg.openrouter_models.contains(&model) {
+                    if backend == Backend::OpenRouter
+                        && !self.cfg.openrouter_models.contains(&model)
+                    {
                         self.cfg.openrouter_models.push(model.clone());
                     }
                     self.seat_choices[self.setup_row - 1].model = model.clone();
-                    self.status = format!("Selected [openrouter] {model}");
+                    self.status = format!("Selected {} · {model}", backend.as_str());
                     self.model_picker = None;
                 } else {
-                    self.status =
-                        "Choose a match with ↓ and Enter, or Tab to use the typed provider/model ID.".into();
+                    self.status = if backend == Backend::OpenRouter {
+                        "Select a match or use Tab for an exact provider/model ID."
+                    } else {
+                        "No match. Try a different search."
+                    }
+                    .into();
                 }
             }
-            KeyCode::Down => {
-                let count = picker.matches(&self.cfg.openrouter_models).len();
-                if count > 0 {
-                    picker.selected = Some(picker.selected.map_or(0, |i| (i + 1).min(count - 1)));
+            KeyCode::Down | KeyCode::Up => {
+                let matches = picker.matches(models);
+                if !matches.is_empty() {
+                    let index = picker.highlighted(&matches);
+                    picker.selected = Some(if code == KeyCode::Down {
+                        (index + 1).min(matches.len() - 1)
+                    } else {
+                        index.saturating_sub(1)
+                    });
                 }
-            }
-            KeyCode::Up => {
-                picker.selected = picker.selected.and_then(|i| i.checked_sub(1));
             }
             KeyCode::Backspace => {
+                self.status.clear();
                 picker.query.pop();
                 picker.selected = None;
             }
             KeyCode::Char(ch) => {
+                self.status.clear();
                 picker.query.push(ch);
                 picker.selected = None;
             }
@@ -710,6 +766,18 @@ impl App {
     }
 
     fn on_key(&mut self, code: KeyCode) {
+        self.buttons.clear();
+        if self.reason_menu {
+            if let KeyCode::Char(c @ '1'..='8') = code {
+                use clap::ValueEnum;
+                let value = crate::harness::openrouter::Reasoning::value_variants()
+                    [(c as u8 - b'1') as usize];
+                self.activate(ui::Action::Reason(value));
+            } else if code == KeyCode::Esc {
+                self.reason_menu = false;
+            }
+            return;
+        }
         if self.model_picker.is_some() {
             self.on_model_picker_key(code);
             return;
@@ -746,6 +814,16 @@ impl App {
                 self.view = View::Overview;
                 self.board_scroll = None;
             }
+            KeyCode::Char('4') if monitor => {
+                self.view = View::Split;
+                self.board_scroll = None;
+            }
+            KeyCode::Char('w') if monitor => {
+                self.follow = !self.follow;
+                if self.follow && self.view == View::Overview {
+                    self.view = View::Stream;
+                }
+            }
             KeyCode::Char(ch @ '1'..='3') if monitor => {
                 let next = match ch {
                     '1' => View::Board,
@@ -753,19 +831,17 @@ impl App {
                     _ => View::Stream,
                 };
                 self.board_scroll = None;
-                self.view = if next == self.view {
-                    View::Overview
-                } else {
-                    next
-                };
+                self.view = next;
             }
             // Setup: ↑/↓ move the focused row (row 0 = player count; 1.. = one
             // model row per session), ←/→ change the focused row's value.
             KeyCode::BackTab | KeyCode::Up | KeyCode::Char('k') if self.focus == Focus::Setup => {
+                self.status.clear();
                 self.setup_row = self.setup_row.saturating_sub(1);
             }
             KeyCode::Tab | KeyCode::Down | KeyCode::Char('j') if self.focus == Focus::Setup => {
                 // Rows: 0 (count) + player_count+1 model rows.
+                self.status.clear();
                 self.setup_row = (self.setup_row + 1).min(self.player_count + 1);
             }
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('m')
@@ -790,6 +866,7 @@ impl App {
             KeyCode::Char('s') | KeyCode::Char('S') if self.focus == Focus::Setup => {
                 self.shuffle_models();
             }
+            KeyCode::Char('T') if self.focus == Focus::Setup => self.reason_menu = true,
             KeyCode::Char('t') if self.focus == Focus::Setup => {
                 self.cfg.openrouter_reasoning = self.cfg.openrouter_reasoning.next_choice();
                 self.status = format!(
@@ -797,39 +874,41 @@ impl App {
                     self.cfg.openrouter_reasoning.label()
                 );
             }
-            KeyCode::Char('/') if self.focus == Focus::Setup && self.setup_row >= 1 => {
-                if self.seat_choices[self.setup_row - 1].backend == Backend::OpenRouter {
-                    self.open_model_picker();
-                }
+            KeyCode::Char('/') if self.focus == Focus::Setup => {
+                self.setup_row = self.setup_row.max(1);
+                self.open_model_picker();
+            }
+            KeyCode::Char('+' | '-') if self.focus == Focus::Setup => {
+                self.activate(ui::Action::Count(if code == KeyCode::Char('+') {
+                    1
+                } else {
+                    -1
+                }));
             }
             KeyCode::Char('b') | KeyCode::Char('B') if self.focus == Focus::Setup => {
                 if self.setup_row >= 1 {
                     let idx = self.setup_row - 1;
                     let nb = self.seat_choices[idx].backend.cycle(1);
-                    let model = self.cfg.default_model(nb);
-                    self.seat_choices[idx].backend = nb;
-                    self.seat_choices[idx].model = model;
-                    let who = if idx == 0 {
-                        "Host".to_string()
-                    } else {
-                        format!("P{}", idx - 1)
-                    };
-                    self.status = format!(
-                        "{who} backend: [{}] {}",
-                        nb.as_str(),
-                        self.seat_choices[idx].model
-                    );
+                    self.activate(ui::Action::Backend(nb));
                 }
             }
-            // Apply the focused row's backend + model to every session.
-            KeyCode::Char('a') if self.focus == Focus::Setup => {
+            KeyCode::Char(scope @ ('a' | 'p')) if self.focus == Focus::Setup => {
                 if self.setup_row >= 1 {
                     let src = self.seat_choices[self.setup_row - 1].clone();
-                    for slot in self.seat_choices.iter_mut() {
+                    let players_only = scope == 'p';
+                    for slot in self.seat_choices.iter_mut().skip(usize::from(players_only)) {
                         *slot = src.clone();
                     }
                     self.default_seat = src.clone();
-                    self.status = format!("ALL sessions: [{}] {}", src.backend.as_str(), src.model);
+                    self.status = format!(
+                        "Copied {} to {}",
+                        src.model,
+                        if players_only {
+                            "players only"
+                        } else {
+                            "all seats"
+                        }
+                    );
                 }
             }
             KeyCode::Enter if self.focus == Focus::Setup => self.launch(),
@@ -840,6 +919,7 @@ impl App {
                     .map(|a| a.agents.len())
                     .unwrap_or(1)
                     .max(1);
+                self.follow = false;
                 self.selected_agent = (self.selected_agent + 1) % n;
                 self.board_scroll = None;
                 self.status.clear();
@@ -852,6 +932,7 @@ impl App {
                     .map(|a| a.agents.len())
                     .unwrap_or(1)
                     .max(1);
+                self.follow = false;
                 self.selected_agent = (self.selected_agent + n - 1) % n;
                 self.board_scroll = None;
                 self.status.clear();
@@ -872,8 +953,10 @@ impl App {
                     self.status = "Selected agent has not reached the reconnect cap.".into();
                 }
             }
-            // Toggle the feed filter: all actions ↔ game-only.
             KeyCode::Char('f') if self.agents.is_some() => {
+                if self.view != View::Split {
+                    self.view = View::Feed;
+                }
                 self.feed_scroll = 0;
                 self.feed_filter = match self.feed_filter {
                     FeedFilter::All => FeedFilter::GameOnly,
@@ -884,9 +967,10 @@ impl App {
                     FeedFilter::GameOnly => "feed: game actions only (f = all)".into(),
                 };
             }
-            // Expand/collapse [think] for the selected agent (default collapsed).
-            // Same as left-click on the stream pane.
             KeyCode::Char('h') if self.agents.is_some() => {
+                if self.view != View::Split {
+                    self.view = View::Stream;
+                }
                 self.toggle_thinking_selected();
             }
             KeyCode::Char(' ') if self.agents.is_some() => {
@@ -897,6 +981,7 @@ impl App {
             KeyCode::Home | KeyCode::End if monitor => {
                 self.scroll_from_bottom = 0;
                 self.feed_scroll = 0;
+                self.story_scroll = 0;
                 self.board_scroll = None;
             }
             KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown if monitor => {
@@ -907,6 +992,9 @@ impl App {
                     _ => -5,
                 };
                 match self.view {
+                    View::Overview => {
+                        self.story_scroll = self.story_scroll.saturating_add_signed(step)
+                    }
                     View::Board => self.scroll_board(-step),
                     View::Feed => self.feed_scroll = self.feed_scroll.saturating_add_signed(step),
                     _ => self.scroll_stream(step as i32),
@@ -1160,6 +1248,7 @@ impl App {
                         self.status.clear();
                         self.auto_tick = true;
                         self.last_tick = Instant::now();
+                        self.started_at = Some(Instant::now());
                         self.focus = Focus::Monitor;
                         self.scroll_from_bottom = 0;
                         self.agents = Some(pool);
@@ -1270,7 +1359,6 @@ impl App {
             );
             (matches!(g.phase, Phase::Ended { .. }), plan_dbg, state_dbg)
         };
-        self.last_targets = plan_dbg.clone();
         // Per-seat silence for wake-holders: "P3:87s" = P3 holds a turn but has
         // not made any RPC for 87s (the "green but idle" / stalled-session signal).
         let outstanding = self
@@ -1351,90 +1439,46 @@ impl App {
         }
     }
 
-    /// Labels of agents actively mid-turn (alive child + outstanding wake).
-    /// Process liveness alone is always true under continuous `await_turn`.
-    fn working_labels(&self) -> Vec<String> {
-        let Some(pool) = self.agents.as_ref() else {
-            return Vec::new();
-        };
-        pool.agents
-            .iter()
-            .filter(|a| {
-                if !*a.running.lock().unwrap() {
-                    return false;
-                }
-                let actor = match a.config.role {
-                    AgentRole::Host => WakeActor::Host,
-                    AgentRole::Player { seat } => WakeActor::Player(seat),
-                };
-                self.wake.has_outstanding(actor)
-            })
-            .map(|a| match a.config.role {
-                AgentRole::Host => "Host".into(),
-                AgentRole::Player { seat } => format!("P{}", seat.0),
-            })
-            .collect()
-    }
-
     fn status_spans(&self) -> Vec<Span<'static>> {
-        let phase = self.phase_label();
-        let silence = self.wake.outstanding_silence();
-        let working = self
-            .working_labels()
-            .into_iter()
-            .map(|seat| {
-                match silence
-                    .iter()
-                    .find(|(name, _)| name == &seat)
-                    .and_then(|(_, s)| *s)
-                {
-                    Some(seconds) => format!("{seat} {seconds}s"),
-                    None => seat,
-                }
-            })
-            .collect::<Vec<_>>();
-        let turn = if !self.auto_tick || self.last_targets.is_empty() {
-            "—".to_string()
-        } else {
-            self.last_targets.join(",")
-        };
-
-        let tick = if self.auto_tick {
-            "Recovery on".to_string()
-        } else {
-            "Recovery off".to_string()
-        };
+        let mut spans = vec![Span::styled(
+            format!(" {} ", self.phase_label()),
+            Style::default().fg(ui::BASE).bg(ui::GOLD).bold(),
+        )];
         if self.results_terminal_logged {
-            return vec![Span::styled(
-                format!(" {phase}"),
-                Style::default().fg(Color::Green).bold(),
-            )];
+            return spans;
         }
-        let mut spans = vec![
-            Span::styled(
-                format!(" {phase} "),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("· turn "),
-            Span::styled(format!("{turn} "), Style::default().fg(Color::Yellow)),
-            Span::raw("· "),
-            Span::styled(format!("{tick} "), Style::default().fg(Color::DarkGray)),
-            Span::raw("· "),
-        ];
-        if working.is_empty() {
+        let turn = self.game_id.and_then(|id| {
+            let st = self.store.lock().ok()?;
+            plan_ticks(st.get(GameId(id))?, self.wake.rotation(), self.wake.stall())
+                .into_iter()
+                .next()
+        });
+        if let Some(target) = turn {
+            let actor = target_label(&target);
             spans.push(Span::styled(
-                "Waiting",
-                Style::default().fg(Color::DarkGray),
+                format!("   {actor}  {}", table::task_label(&target)),
+                Style::default().fg(ui::ACCENT).bold(),
             ));
-        } else {
-            spans.push(Span::styled(
-                format!("Since last call: {}", working.join(", ")),
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ));
+            let age = self
+                .wake
+                .outstanding_silence()
+                .into_iter()
+                .find(|(label, _)| *label == actor)
+                .and_then(|(_, s)| s);
+            if let Some(secs) = age {
+                spans.push(Span::styled(
+                    format!("   {secs}s since tool call"),
+                    Style::default().fg(if secs >= 45 { ui::GOLD } else { ui::MUTED }),
+                ));
+            }
+        }
+        if let Some(start) = self.started_at {
+            let secs = start.elapsed().as_secs();
+            spans.push(Span::raw(format!(
+                "   {:02}:{:02} elapsed",
+                secs / 60,
+                secs % 60
+            )));
         }
         spans
     }
@@ -1723,7 +1767,6 @@ fn draw_action_feed(f: &mut Frame, area: Rect, app: &mut App) {
         ));
     }
 
-    // Tail-anchored window over the visual rows.
     app.feed_scroll = app.feed_scroll.min(rows.len().saturating_sub(inner_h));
     let end = rows.len().saturating_sub(app.feed_scroll);
     let start = end.saturating_sub(inner_h);
@@ -1918,46 +1961,6 @@ fn role_style(c: Character) -> Style {
     }
 }
 
-fn draw_model_picker(f: &mut Frame, area: Rect, app: &App, picker: &ModelPicker) {
-    let current = &app.seat_choices[app.setup_row - 1].model;
-    let matches = picker.matches(&app.cfg.openrouter_models);
-    let visible = area.height.saturating_sub(7) as usize;
-    let offset = picker
-        .selected
-        .map_or(0, |i| (i + 1).saturating_sub(visible));
-    let mut lines = vec![
-        Line::styled(
-            format!(" Search or paste ID   {}_", picker.query),
-            Style::default().fg(Color::Cyan).bold(),
-        ),
-        Line::raw(format!(" Current   {current}")),
-        Line::raw(format!(
-            " {} matches   ·   {}",
-            matches.len(),
-            app.catalog_note
-        )),
-        Line::raw(" ↓ Highlight a match, or press Tab to use your exact ID."),
-        Line::raw(""),
-    ];
-    for (index, model) in matches.iter().enumerate().skip(offset).take(visible) {
-        let selected = picker.selected == Some(index);
-        lines.push(Line::from(Span::styled(
-            format!("{} {model}", if selected { "▶" } else { " " }),
-            if selected {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            },
-        )));
-    }
-    f.render_widget(
-        Paragraph::new(lines).block(panel("OpenRouter models")),
-        area,
-    );
-}
-
 fn draw_board_panel(f: &mut Frame, area: Rect, app: &mut App) {
     let dim = Style::default().fg(Color::DarkGray);
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1971,7 +1974,6 @@ fn draw_board_panel(f: &mut Frame, area: Rect, app: &mut App) {
         row_map.push(agent);
     };
 
-    // Snapshot grimoire + noms under a short store lock (display only).
     let board = board_snapshot(app);
 
     if let Some(pool) = app.agents.as_ref() {
@@ -1996,7 +1998,7 @@ fn draw_board_panel(f: &mut Frame, area: Rect, app: &mut App) {
             };
             let selected = i == app.selected_agent;
             let mark = if selected { "▶" } else { " " };
-            let detailed = app.view == View::Board || area.width >= 52;
+            let detailed = app.view == View::Board || (app.view == View::Split && area.width >= 52);
             let model = if detailed {
                 format!(" · {} / {}", a.config.backend.as_str(), a.config.model)
             } else {
@@ -2293,10 +2295,15 @@ fn draw_board_panel(f: &mut Frame, area: Rect, app: &mut App) {
         app.board_scroll = Some(start);
     }
     app.board_agent_rows = visual.iter().skip(start).take(height).copied().collect();
-    let title = if max > 0 {
-        format!("1 Board  {}–{}/{}", start + 1, start + height, visual.len())
+    let label = if app.view == View::Overview {
+        "Grimoire"
     } else {
-        "1 Board".into()
+        "Board"
+    };
+    let title = if max > 0 {
+        format!("{label}  {}–{}/{}", start + 1, start + height, visual.len())
+    } else {
+        label.into()
     };
     let p = Paragraph::new(lines)
         .block(panel(title))
@@ -2305,7 +2312,7 @@ fn draw_board_panel(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_widget(p, area);
 }
 
-/// Host-only board snapshot for the left pane (grimoire + noms). Display only.
+/// Operator views may show hidden roles and reminders from this snapshot.
 struct BoardSnapshot {
     phase_short: String,
     pending_host: Option<String>,
@@ -2410,7 +2417,8 @@ fn board_snapshot(app: &App) -> Option<BoardSnapshot> {
 
 fn draw_monitor(f: &mut Frame, area: Rect, app: &mut App) {
     let [board, feed, stream] = match app.view {
-        View::Overview if area.width < 96 => {
+        View::Overview => return table::draw(f, area, app),
+        View::Split if area.width < 96 => {
             let [left, right] =
                 Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
                     .areas(area);
@@ -2419,7 +2427,7 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &mut App) {
                     .areas(right);
             [left, feed, stream]
         }
-        View::Overview => Layout::horizontal([
+        View::Split => Layout::horizontal([
             Constraint::Percentage(33),
             Constraint::Percentage(33),
             Constraint::Percentage(34),
@@ -2427,7 +2435,11 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &mut App) {
         .areas(area),
         View::Board => [area, Rect::default(), Rect::default()],
         View::Feed => [Rect::default(), area, Rect::default()],
-        View::Stream => [Rect::default(), Rect::default(), area],
+        View::Stream => [
+            Rect::default(),
+            Rect::default(),
+            table::agent_header(f, area, app),
+        ],
     };
     app.hit_agents = board;
     app.hit_stream = stream;
@@ -2477,7 +2489,7 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &mut App) {
     } else {
         "Off"
     };
-    let title = format!("3 Stream {agent_title} · {tail} · h {thinking}");
+    let title = format!("{agent_title} · {tail} · Thinking {thinking}");
     let log_p = para.block(panel(title)).scroll((scroll_y_u16, 0));
     f.render_widget(log_p, stream);
 }
@@ -2567,6 +2579,11 @@ mod tests {
         assert_eq!(
             picker.choice(&models).as_deref(),
             Some("other/provider-model:variant")
+        );
+        picker.query = "provider/model".into();
+        assert_eq!(
+            picker.highlighted(&["provider/model:free", "provider/model"]),
+            1
         );
         picker.query = "provider/MODEL".into();
         assert_eq!(picker.matches(&models).len(), 2);

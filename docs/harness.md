@@ -8,7 +8,7 @@ It:
 2. Exposes that game over a **Unix-socket tool RPC**.
 3. Runs a host and one agent per player. Each can use Grok, Claude Code or OpenRouter.
 4. Routes every seat's tools through its own token-bound `botc-agent-mcp` process.
-5. Shows a **ratatui** board: fused agents+grimoire panel (with live noms), a live **action feed** (every agent tool call, game actions highlighted), and the selected agent's stream.
+5. Opens the live Table with a public conversation, vote tracker and operator Grimoire. The Board, Calls, Agent and Split tabs provide more detail.
 
 ```
 ┌────────────────────────────────────────────────────────────┐
@@ -61,7 +61,7 @@ export OPENROUTER_API_KEY
 OPENROUTER_MODEL=openrouter/auto ./target/debug/botc-tui
 ```
 
-Select a Host or player row, press `b` until it shows `openrouter`, then press `/`.
+Click a seat, choose **OpenRouter** in the editor and click **Choose model** or press `/`.
 The [chat model catalog](https://openrouter.ai/models) loads in the background.
 Type a search term, use the arrow keys to highlight a result and press Enter.
 To use an exact `provider/model` ID, paste it and press Tab. This works even when the
@@ -74,7 +74,7 @@ Without presets, switching to OpenRouter selects `openrouter/auto`. The results 
 the requested ID, including any routing suffix. For comparisons between specific models,
 choose explicit IDs since an automatic router may select different models across requests.
 
-Press **`t` during setup** to cycle the [reasoning setting](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)
+Click the **reasoning** control or press **Shift+T** to choose a budget directly. Press **`t` during setup** to cycle the [reasoning setting](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)
 for every OpenRouter seat, including the host. Set `OPENROUTER_REASONING` to choose a startup value.
 
 | Value | Request per completion |
@@ -106,64 +106,62 @@ end the process and the normal per-agent reconnect budget applies.
 
 ### Setup screen
 
-The setup screen is a roster: the player-count row on top, then **one model row per
-session** (Host, P0, P1, …).
+Select a seat from the roster. The editor appears alongside it or underneath on a
+small terminal. Click a backend and choose a model. Click a result to use it, or
+type a search and press Enter to accept the highlighted result. Changes apply to
+the selected seat immediately. Choose **Players only** to keep a separate host
+model or **All seats** to give the whole table the same backend and model.
 
-| Key | Action |
+| Control | Action |
 | --- | --- |
-| `?` | Show shortcuts, backend paths and log locations. Esc returns to setup |
-| `↑` / `↓`, Tab / Shift+Tab, click or scroll | Select player count, host or a player |
-| `r` | Reroll roles using assignment history |
-| `s` | Balance player models from eligible completed games, keeping the host |
-| `←` / `→` or `m` / `M` | Change the focused row: player count 5–15, or that **session's model** |
-| `b` | Cycle the current session through Grok, Claude Code and OpenRouter |
-| `t` | Cycle reasoning for all OpenRouter seats |
-| `/` | Search the OpenRouter catalog or enter a model ID on an OpenRouter row |
-| `a` | Apply the focused backend and model to every session |
-| `Enter` | Create the game and launch the selected agents |
-| `q` | Quit and remove the session workdirs |
+| `+` / `-` | Set the player count between 5 and 15 |
+| `↑` / `↓`, Tab / Shift+Tab or wheel | Move between seats and the count row |
+| `←` / `→` | Cycle models or change the player count on the count row |
+| `b` / `/` | Cycle backends / search the current backend |
+| `a` / `p` | Copy to all seats / players only |
+| `t` / Shift+T | Cycle the OpenRouter reasoning preset / open the menu |
+| `r` / `s` | Reroll roles / balance player models using completed games |
+| Enter | Launch with the displayed roles and models |
+| `?` | Show shortcuts, backend paths and log locations |
+| `q` / Esc | Quit setup |
 
-Grok choices come from `grok models`. Claude Code uses a curated list. Each session keeps its selected backend and model across restarts.
+Grok choices come from `grok models`. Claude Code uses a curated list.
+OpenRouter supports its catalog and exact IDs. Each agent keeps its selection across reconnects.
 
 ### Monitor screen
 
-Press **1** for the board, **2** for actions or **3** for the selected agent's stream.
-Press **0** or **Esc** to return to the overview. Below 96 columns, actions and the
-stream stack beside the board. The top bar shows the phase, scheduled turn, automatic
-recovery setting and time since active agents last contacted the engine.
+Click the tabs or use the number keys. The header shows the phase, scheduled task,
+time since the active agent's last tool call and elapsed game time.
 
-**Board.** Green dots indicate active turns, yellow dots indicate waiting agents and
-hollow circles indicate stopped processes. The board shows true roles, the Drunk's
-believed character, life status and active reminders. Select a seat to see its model
-and usage in the footer between status messages. Zoom the board for all seat details.
-
-**Usage** shows cumulative and recent token counts. Grok and Claude Code can also report context usage. OpenRouter reports tokens per completion when supplied by the provider.
-
-Team colours match setup (Townsfolk green, Outsider yellow, Minion/Demon red). Below the roster, a **live noms tracker**: closed nominations with yes totals (and `≥½` when they meet threshold) plus the open vote with a running tally (`P0✓ P3✗ P1–` for pass).
-
-| Key / mouse | Action |
+| Tab | What you can do |
 | --- | --- |
-| `?` | Open keyboard help and diagnostics. Esc returns to the game |
-| `Tab` / `Shift+Tab` / **click board row** | Select agent stream (resets to live tail) |
-| `Space` | Nudge waiters and respawn stopped sessions within their reconnect budget |
-| `t` | Toggle automatic respawning of stopped sessions |
-| `r` | Reset the selected stopped agent's reconnect cap and retry it |
-| `f` | Feed filter: **all actions ↔ game-only** |
-| `h` / **click stream** | Expand/collapse **thinking** for the selected agent (default: collapsed) |
-| **click feed row** | Expand/collapse that action: full args (tokens redacted) + result/error |
+| **0 Table** | Read public speech, announcements, nominations, votes and deaths. The tally stays visible while a vote is open. Scroll back to hold your place as new events arrive. |
+| **1 Board** | Review true roles, the Drunk's face, reminders, ghost votes, token usage and nominations. |
+| **2 Calls** | Inspect engine calls. Click a row for arguments and results. Press `f` to filter out routine reads. |
+| **3 Agent** | Select a seat to read its stream and see token and reconnect counts. Press `h` to toggle thinking and `w` to follow the active agent. |
+| **4 Split** | See the board, calls and selected stream together. Below 96 columns, calls and the stream stack beside the board. |
+
+**The Table is an operator view.** Its Town square uses the public event log.
+The adjacent Grimoire shows hidden information. Click a Grimoire seat to open its
+Agent tab. On terminals narrower than 70 columns the Table dedicates its full
+width to the conversation. Use Board to inspect roles.
+
+| Control | Action |
+| --- | --- |
+| Esc / `0` | Return to the Table |
+| Tab / Shift+Tab | Select the next / previous agent and stop following |
 | Mouse wheel | Scroll the panel under the pointer |
-| `PgUp` / `PgDn` / `↑` / `↓` | Scroll the enlarged panel, or the stream in overview |
-| `Home` / `End` | Return to the selected seat and latest activity |
+| `PgUp` / `PgDn` / `↑` / `↓` | Scroll the current view or the agent stream in Split |
+| Home / End | Return to the latest activity |
+| `t` | Toggle automatic recovery |
+| `r` | Reset the selected stopped agent's reconnect cap and retry |
+| Space | Wake waiting agents and check for stopped sessions |
+| `?` | Open keyboard help and diagnostics |
 | `q` | Quit. During play, confirm with `y` or cancel with Esc |
 
-**Action feed.** Calls appear in chronological order with game actions highlighted
-and errors in red. Press `f` to hide information reads. Click a row to expand its
-arguments and result. Speech and announcements appear in full.
-
-**Stream.** OpenRouter shows a request notice, then displays the model’s JSON action
-and any reasoning the provider supplies. Providers that return a single response show
-the whole action at once. Thinking starts collapsed into a line count. Press `h` or
-click the stream to toggle it independently for each agent.
+OpenRouter shows a request notice, then the model's JSON action and any reasoning
+the provider supplies. Providers that return a single response show the whole
+action at once. Thinking starts collapsed and visibility is independent per agent.
 
 ### Expired OpenRouter turns
 

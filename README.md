@@ -48,7 +48,8 @@ start the TUI with `OPENROUTER_MODEL=openrouter/auto ./target/debug/botc-tui`.
 Use `/` on an OpenRouter row to search the live catalog or enter an exact chat model ID.
 
 Press `?` in the [TUI](docs/harness.md#monitor-screen) for shortcuts and log locations.
-During play, press `1`, `2` or `3` to enlarge the board, actions or stream. Esc returns to the overview.
+Start on **Table** to follow conversation and voting. Click a seat to inspect the agent,
+or press `w` to follow the current turn. Press `4` for Split and Esc to return to Table.
 
 ### Pre-commit hook
 
