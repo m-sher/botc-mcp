@@ -39,9 +39,13 @@ cargo clippy --all-targets -- -D warnings
 # MCP server on stdin/stdout (line-delimited JSON-RPC 2.0)
 cargo run --bin botc-mcp
 
-# Multi-agent monitoring TUI (spawns headless Grok sessions)
+# Monitor Grok, Claude Code and OpenRouter agents
 cargo run --bin botc-tui
 ```
+
+For [OpenRouter setup](docs/harness.md#openrouter), export `OPENROUTER_API_KEY` and
+start the TUI with `OPENROUTER_MODEL=openrouter/auto ./target/debug/botc-tui`.
+Use `/` on an OpenRouter row to search the live catalog or enter an exact chat model ID.
 
 ### Pre-commit hook
 

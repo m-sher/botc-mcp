@@ -3,15 +3,15 @@
 //! Architecture:
 //! - The TUI owns a [`crate::mcp_server::SharedStore`] (one game).
 //! - A Unix-socket RPC server exposes the same tools as the MCP stdio server.
-//! - Each agent seat runs a headless CLI ([`agents::Backend`]: grok or Claude Code)
-//!   with a project-scoped MCP config that launches `botc-agent-mcp` (stdio proxy)
-//!   bound to that agent's token. Backends are per-seat, so one game can mix them.
+//! - Each seat uses a token-bound `botc-agent-mcp` process. Grok and Claude Code
+//!   use its stdio interface. OpenRouter runs the chat loop inside the proxy.
 //! - The TUI polls host/public state and tails agent stdout for monitoring.
 
 pub mod action_log;
 pub mod agents;
 pub mod balance;
 pub mod debug_log;
+pub mod openrouter;
 pub mod prompts;
 pub mod proxy_acl;
 pub mod results_log;

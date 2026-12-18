@@ -1146,6 +1146,10 @@ mod tests {
 
     #[test]
     fn node_key_golden() {
+        assert_eq!(
+            node_key("openrouter", "provider/model:free"),
+            "openrouter:provider/model:free"
+        );
         // Legacy grok (no backend) and explicit grok both stay bare → same node.
         assert_eq!(node_key("", "grok-build"), "grok-build");
         assert_eq!(node_key("grok", "grok-build"), "grok-build");

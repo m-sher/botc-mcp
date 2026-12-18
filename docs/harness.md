@@ -6,8 +6,8 @@ It:
 
 1. Creates one shared in-process game (Storyteller authority).
 2. Exposes that game over a **Unix-socket tool RPC**.
-3. Spawns **N player + 1 host** headless [Grok Build](https://grok.x.ai) sessions.
-4. Each session loads a project-scoped MCP config pointing at `botc-agent-mcp`, a stdio MCP proxy that injects that agent’s token and forwards tools to the shared engine.
+3. Runs a host and one agent per player. Each can use Grok, Claude Code or OpenRouter.
+4. Routes every seat's tools through its own token-bound `botc-agent-mcp` process.
 5. Shows a **ratatui** board: fused agents+grimoire panel (with live noms), a live **action feed** (every agent tool call, game actions highlighted), and the selected agent's stream.
 
 ```
@@ -20,23 +20,22 @@ It:
                 │ Unix socket tool RPC
      ┌──────────┼──────────┬──────────┐
      ▼          ▼          ▼          ▼
- botc-agent-mcp … (stdio MCP, one per Grok session)
+ botc-agent-mcp processes (one per session)
      ▲          ▲          ▲          ▲
-     │          │          │          │
-  grok -p    grok -p    grok -p    grok -p
-  (host)     (P0)       (P1)       …
+  Claude    OpenRouter    Grok    OpenRouter
+  (host)       (P0)       (P1)       (P2)
 ```
 
 ## Build
 
-**Both binaries are required.** `botc-tui` spawns `botc-agent-mcp` as the per-agent MCP proxy; if the proxy is missing, agents start but cannot call tools.
+**Both binaries are required.** The TUI checks for `botc-agent-mcp` before launching the agents.
 
 ```bash
 cargo build --bins
 # produces: target/debug/botc-tui  target/debug/botc-agent-mcp  target/debug/botc-mcp
 ```
 
-Ensure `grok` is on your `PATH` (or `~/.grok/bin/grok`) and you are authenticated (`grok login` or `XAI_API_KEY`).
+Only install and authenticate the backends you select. Grok uses the `grok` CLI and Claude Code uses `claude`. An all-OpenRouter table needs neither CLI.
 
 ## Run
 
@@ -51,6 +50,41 @@ cargo run --bin botc-tui
 
 `cargo run --bin botc-tui` alone only ensures `botc-tui` is built. The TUI checks that `botc-agent-mcp` exists at launch and refuses to spawn agents with a clear error if it does not.
 
+### OpenRouter
+
+Build both binaries, then set `OPENROUTER_API_KEY` in the environment of the TUI.
+For an all-OpenRouter table, set `OPENROUTER_MODEL` before launch. For example, in Bash:
+
+```bash
+read -rs -p 'OpenRouter API key: ' OPENROUTER_API_KEY
+export OPENROUTER_API_KEY
+OPENROUTER_MODEL=openrouter/auto ./target/debug/botc-tui
+```
+
+Select a Host or player row, press `b` until it shows `openrouter`, then press `/`.
+The [chat model catalog](https://openrouter.ai/models) loads in the background.
+Type a search term, use the arrow keys to highlight a result and press Enter.
+To use an exact `provider/model` ID, paste it and press Tab. This works even when the
+catalog is unavailable and preserves suffixes such as `:free`. Esc cancels the picker.
+Press `a` to copy a selection to the whole table. Press Enter on the setup screen to launch.
+
+`OPENROUTER_MODELS` accepts comma-separated IDs for the arrow-key picker. When
+`OPENROUTER_MODEL` is unset, the first preset becomes the initial selection for all sessions.
+Without presets, switching to OpenRouter selects `openrouter/auto`. The results log stores
+the requested ID, including any routing suffix. For comparisons between specific models,
+choose explicit IDs since an automatic router may select different models across requests.
+
+The proxy waits locally for a turn. On a wake it sends the prompt, recent interaction history
+and that seat's authorized game information to the [Chat Completions API](https://openrouter.ai/docs/api/reference/overview).
+**An OpenRouter host sends the Grimoire to the provider.** Player requests use the player's
+private view. The proxy adds the game token locally and checks the tool allowlist before
+calling the engine. The API key goes in the HTTP authorization header.
+
+A chat model must be able to return a JSON action in text. Native tool calling is optional.
+Idle polls do not call the provider. Multiple completions per wake can incur charges.
+If the model cannot follow the format, the runner limits retries. Provider or context errors
+end the process and the normal per-agent reconnect budget applies.
+
 ### Setup screen
 
 The setup screen is a roster: the player-count row on top, then **one model row per
@@ -60,18 +94,13 @@ session** (Host, P0, P1, …).
 | --- | --- |
 | `↑` / `↓` | Move between rows (count row / Host / P0 / P1 / …) |
 | `←` / `→` or `m` / `M` | Change the focused row: player count 5–15, or that **session's model** |
-| `a` | Apply the focused row's model to **all** sessions |
-| `Enter` | Create game, start night 1, spawn Grok agents |
-| `q` | Quit (kills Grok children and removes workdirs) |
+| `b` | Cycle the current session through Grok, Claude Code and OpenRouter |
+| `/` | Search the OpenRouter catalog or enter a model ID on an OpenRouter row |
+| `a` | Apply the focused backend and model to every session |
+| `Enter` | Create the game and launch the selected agents |
+| `q` | Quit and remove the session workdirs |
 
-**Models are per session** — each agent (host and every seat) can run a different model,
-e.g. a strong model as the Storyteller and mixed models across seats. Each pick becomes that
-agent's `-m` on every headless `grok` spawn (and `--resume` ticks keep the same model). At
-setup the TUI runs `grok models`, parses the available IDs + default, and uses that list for
-every row's picker (see `discover_models` / `parse_grok_models_output` in
-`src/harness/agents.rs`); the CLI default is every row's starting pick. If the CLI is missing
-or returns nothing, the picker falls back to the current `model` string alone. The monitor
-shows each agent's model in the agents list and the stream title.
+Grok choices come from `grok models`. Claude Code uses a curated list. Each session keeps its selected backend and model across restarts.
 
 ### Monitor screen
 
@@ -84,7 +113,7 @@ Three columns — **left: board** (agents + grimoire + noms) · **center: action
 | Host | `●/○` running, model, phase, `pending_host` / night wake |
 | Seat | `●/○`, true role (Drunk shows face), model; second line: alive/DEAD, team, poison, monk, butler master, ghost/slayer/virgin flags; third line: **token usage** |
 
-**Usage line** (per agent): cumulative spend `Σ…`, last tick total, and context fill from the session (`ctx N% (used / window)`). Cyan under 50%, yellow 50–79%, red ≥80%. Values come from each headless tick’s streaming-json `end.usage` plus `signals.json` after the process exits.
+**Usage** shows cumulative and recent token counts. Grok and Claude Code can also report context usage. OpenRouter reports tokens per completion when supplied by the provider.
 
 Team colours match setup (Townsfolk green, Outsider yellow, Minion/Demon red). Below the roster, a **live noms tracker**: closed nominations with yes totals (and `≥½` when they meet threshold) plus the open vote with a running tally (`P0✓ P3✗ P1–` for pass).
 
@@ -104,9 +133,7 @@ Team colours match setup (Townsfolk green, Outsider yellow, Minion/Demon red). B
 
 **Action feed (center).** Always the action feed — no grimoire toggle. Every agent tool RPC, newest last, colour-coded by caller. **Game actions** highlighted (`▶` + cyan summary); info reads dimmed; errors red. **`f`** filters to game-only. **`say` / `st_announce`** show the full quote. **Click** a row to expand args/result.
 
-**Stream pane:** the selected agent's raw output streams **live, token by token** (no
-buffering until a block finishes) and is **coloured by kind** rather than tagged — model
-text is default, **thinking is dim grey**, **stderr yellow**, and turn/error notices cyan/red.
+**Stream pane.** The CLI agents stream text and reasoning as available. The OpenRouter runner reports session status and token counts. See the action feed for its tool calls.
 Model thinking is **collapsed by default** (a one-line `· thinking… N line(s) …` stand-in) so
 you see game-facing output first; **`h`** or **left-click the stream** expands that agent's
 full thinking; again collapses. Expansion is **per agent**; the title shows `·think▾`/`·think▸`.
@@ -198,18 +225,18 @@ with no `RPC Host …` between them means the host agent isn't calling any tools
 
 Each agent gets `/tmp/botc-harness-<uuid>/{host,seat0,…}/`:
 
-- `.grok/config.toml` — project MCP → `botc-agent-mcp --socket … --token-file … --game-id … --role …`
-- `agent.token` — opaque seat/host secret (not shared across agents)
-- `prompt.txt` — last kickoff/tick prompt
+- Grok uses `.grok/config.toml` and Claude Code uses `.mcp.json`. OpenRouter runs directly in the proxy.
+- `agent.token` contains the local seat or host credential. The harness creates it with owner-only permissions.
+- `prompt.txt` contains the latest kickoff or reconnect prompt.
 
-On quit (`q`) or process exit, the harness **kills** all Grok children and **removes** the work root (token files do not linger).
+On normal shutdown the harness stops the agent processes and removes the work root.
 
 ## Security notes
 
 - Tokens are **never** put in another agent’s prompt or MCP config.
 - Player proxies always inject their own token; they cannot escalate to host unless given the host token file.
 - Role ACL in `botc-agent-mcp` denies host-only tools for player agents (JSON-RPC `-32602`).
-- The TUI process holds the real grimoire for monitoring only.
+- The TUI owns the game state. Only the host and authorized abilities can read the Grimoire.
 - **Agents are confined to *playing*, not exploring.** `grok-build` is a software-engineering
   agent by default — given a shell it will `find`/`read` the filesystem to locate the game's
   source or *other seats' `agent.token` files*. So each headless agent is launched with the
@@ -224,7 +251,7 @@ On quit (`q`) or process exit, the harness **kills** all Grok children and **rem
 
 ## Continuous sessions (`await_turn`)
 
-Agents are **long-lived** headless processes (one kickoff, then `--resume` only to recover crashes). After orientation they loop on MCP **`await_turn`**:
+Agents use long-lived processes. CLI clients can resume their sessions. OpenRouter reconnects by reading the current game state and public log.
 
 | `status` | Meaning | Agent should |
 | --- | --- | --- |
@@ -246,9 +273,9 @@ Turn routing still uses [`plan_ticks`](../src/harness/scheduler.rs); the coordin
 ## Limitations (v1)
 
 - Headless processes still **exit** if the model stops calling tools without `await_turn`; the TUI **respawns** with a reconnect prompt when auto-respawn is on.
-- Auto-approve uses a **single** flag (`--yolo`). Do not also pass `--always-approve` (same clap option → CLI error).
-- First-run success is required before `--resume` is used; a failed kickoff retries with a fresh `--session-id`.
-- Host-first Storyteller pauses require the **host** Grok agent (or skip defaults via host tools) to resolve night info.
+- Grok auto-approval uses a **single** flag (`--yolo`). Do not also pass `--always-approve` (same clap option → CLI error).
+- CLI clients use stream events to determine whether a session can resume.
+- The host resolves Storyteller decisions or accepts engine defaults, regardless of backend.
 - Cost: N+1 concurrent long-lived sessions (each mostly blocked in `await_turn`).
 - Progression is player/engine-driven; the host is only needed for `pending_host` decisions and stall fallbacks. Dead players don't get speaking turns (they still vote with their ghost vote); day length is bounded by `DISCUSSION_ROUNDS`.
 
@@ -256,7 +283,7 @@ Turn routing still uses [`plan_ticks`](../src/harness/scheduler.rs); the coordin
 
 | Suite | Command |
 | --- | --- |
-| Default (no live Grok) | `cargo test` |
+| Default (offline, including a scripted OpenRouter game) | `cargo test` |
 | Socket / arg construction / scroll / stop | included in default suite |
 | Live Grok smoke (network + auth) | `cargo test --test harness_grok_live -- --ignored --nocapture` |
 

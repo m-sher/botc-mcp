@@ -1,4 +1,4 @@
-//! Spawn headless Grok sessions with per-agent MCP proxy config.
+//! Spawn headless agent sessions with per-agent MCP access.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,14 +20,13 @@ pub enum AgentRole {
     Player { seat: SeatId },
 }
 
-/// Which agent CLI runs a seat's turns. Per-seat (on [`AgentConfig`]) so a single
-/// game can mix grok and claude players. `Grok` is the default, so a construction
-/// site or corpus record that omits a backend runs on grok.
+/// Which backend runs a seat's turns. A game can mix backends per seat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Backend {
     #[default]
     Grok,
     Claude,
+    OpenRouter,
 }
 
 impl Backend {
@@ -36,15 +35,17 @@ impl Backend {
         match self {
             Backend::Grok => "grok",
             Backend::Claude => "claude",
+            Backend::OpenRouter => "openrouter",
         }
     }
 
     /// Cycle to another backend by `delta` steps (setup picker; wraps both ways).
     pub fn cycle(self, delta: i32) -> Self {
-        const N: i32 = 2;
+        const N: i32 = 3;
         match (self as i32 + delta).rem_euclid(N) {
             0 => Backend::Grok,
-            _ => Backend::Claude,
+            1 => Backend::Claude,
+            _ => Backend::OpenRouter,
         }
     }
 }
@@ -57,8 +58,7 @@ pub struct AgentConfig {
     pub game_id: u64,
     /// Model this agent's sessions run on (picked per seat in setup).
     pub model: String,
-    /// Which CLI backend runs this seat's turns; per-seat so one game can mix
-    /// grok and claude players.
+    /// Which backend runs this seat's turns.
     pub backend: Backend,
 }
 
@@ -66,11 +66,9 @@ pub struct AgentConfig {
 pub struct HarnessConfig {
     /// Number of player seats (5–15). Host is +1 session.
     pub player_count: usize,
-    /// Default model: the starting pick for every session row in setup and the
-    /// fallback when a seat has no pick. The model actually used by an agent is
-    /// per-session ([`AgentConfig::model`]).
+    /// Default Grok model for seats assigned to that backend.
     pub model: String,
-    /// Models available in the setup pickers — filled from `grok models` at TUI start.
+    /// Grok model IDs discovered at TUI startup.
     pub available_models: Vec<String>,
     pub grok_bin: PathBuf,
     /// Path to the `claude` (Claude Code) binary for claude-backed seats.
@@ -80,6 +78,8 @@ pub struct HarnessConfig {
     pub claude_models: Vec<String>,
     /// Default claude model — the starting pick / fallback for a claude seat.
     pub claude_model: String,
+    pub openrouter_models: Vec<String>,
+    pub openrouter_model: String,
     pub agent_mcp_bin: PathBuf,
     pub work_root: PathBuf,
     pub socket_path: PathBuf,
@@ -110,6 +110,8 @@ impl Default for HarnessConfig {
             claude_bin: PathBuf::from("claude"),
             claude_models: Vec::new(),
             claude_model: "claude-opus-5".into(),
+            openrouter_models: Vec::new(),
+            openrouter_model: "openrouter/auto".into(),
             agent_mcp_bin: PathBuf::from("botc-agent-mcp"),
             work_root: PathBuf::from("/tmp/botc-harness"),
             socket_path: PathBuf::from("/tmp/botc-harness/engine.sock"),
@@ -153,6 +155,7 @@ impl HarnessConfig {
         match backend {
             Backend::Grok => &self.available_models,
             Backend::Claude => &self.claude_models,
+            Backend::OpenRouter => &self.openrouter_models,
         }
     }
 
@@ -161,6 +164,7 @@ impl HarnessConfig {
         match backend {
             Backend::Grok => self.model.clone(),
             Backend::Claude => self.claude_model.clone(),
+            Backend::OpenRouter => self.openrouter_model.clone(),
         }
     }
 }
@@ -253,6 +257,7 @@ pub fn parse_grok_models_output(stdout: &str) -> (Vec<String>, Option<String>) {
 pub fn discover_models(grok_bin: &Path) -> (Vec<String>, Option<String>) {
     let output = match Command::new(grok_bin)
         .arg("models")
+        .env_remove("OPENROUTER_API_KEY")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -434,18 +439,16 @@ impl ChildSlot {
     }
 }
 
-/// Token spend for one headless tick, from streaming-json `end.usage`.
+/// Token spend from one reported usage event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TickUsage {
     pub input_tokens: u64,
     pub cache_read_input_tokens: u64,
-    /// Claude cache-*write* tokens (`cache_creation_input_tokens`). Grok has no such
-    /// field and leaves this 0; for Claude it routinely dwarfs every other bucket, so
-    /// it is load-bearing for `total_tokens` — omitting it under-counts spend hugely.
+    /// Cache-write prompt tokens reported by Claude or OpenRouter.
     pub cache_creation_input_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
-    /// Full prompt+output including cache (per Grok headless docs).
+    /// Full prompt and output token count including cache.
     pub total_tokens: u64,
     pub num_turns: Option<u32>,
 }
@@ -638,8 +641,7 @@ pub fn read_session_context(workdir: &Path, session_id: &str) -> Option<ContextW
 
 /// `<workdir>/.grok/sessions/{url-encoded-abs-cwd}/{session_id}/signals.json`
 ///
-/// The agent's grok HOME is redirected to its workdir (see `spawn_grok_tick`), so
-/// sessions live under the workdir, not the harness's `~/.grok`.
+/// Grok sessions are stored under the isolated workdir.
 fn grok_session_signals_path(workdir: &Path, session_id: &str) -> Option<PathBuf> {
     if session_id.is_empty() {
         return None;
@@ -664,9 +666,9 @@ pub struct LiveAgent {
     pub workdir: PathBuf,
     /// Live stream buffer (kinded lines for coloured, un-chunked display).
     pub log: Arc<Mutex<Vec<LogLine>>>,
-    /// True while a headless Grok child for this agent is alive.
+    /// True while a headless child for this agent is alive.
     pub running: Arc<Mutex<bool>>,
-    /// True only after a **successful** first headless run.
+    /// True after a child exits with stream evidence of a session.
     pub session_started: Arc<Mutex<bool>>,
     /// Token spend + context window (updated each tick).
     pub usage: Arc<Mutex<AgentUsage>>,
@@ -707,6 +709,10 @@ impl AgentPool {
                 Backend::Claude => {
                     fs::create_dir_all(workdir.join(".claude"))?;
                     write_claude_mcp_config(&workdir, cfg, &a.token, a.game_id, a.role)?;
+                }
+                Backend::OpenRouter => {
+                    fs::create_dir_all(&workdir)?;
+                    write_agent_token(&workdir, &a.token)?;
                 }
             }
             let session_id = uuid::Uuid::new_v4().to_string();
@@ -843,7 +849,7 @@ impl AgentPool {
         Ok(n)
     }
 
-    /// Kill all grok children and remove workdirs containing tokens.
+    /// Kill all agent children and remove workdirs containing tokens.
     pub fn stop_all(&mut self) {
         for agent in &mut self.agents {
             *agent.running.lock().unwrap() = false;
@@ -917,6 +923,34 @@ impl Drop for AgentPool {
     }
 }
 
+/// Publish a fresh token file without following a stale file or symlink.
+fn write_agent_token(workdir: &Path, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let temp_path = workdir.join(format!(".agent-token-{}", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp_path)?;
+    let result = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(token.as_bytes())?;
+        drop(file);
+        fs::rename(&temp_path, workdir.join("agent.token"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
 fn write_agent_mcp_config(
     workdir: &Path,
     cfg: &HarnessConfig,
@@ -926,7 +960,7 @@ fn write_agent_mcp_config(
 ) -> std::io::Result<()> {
     let mcp_bin = resolve_agent_mcp_bin(cfg);
     let token_path = workdir.join("agent.token");
-    fs::write(&token_path, token)?;
+    write_agent_token(workdir, token)?;
     let sock = cfg.socket_path.display();
     let bin = mcp_bin.display();
     let tok = token_path.display();
@@ -961,10 +995,7 @@ tool_timeouts = {{ await_turn = {await_client} }}
 "#
     ));
     fs::write(workdir.join(".grok/config.toml"), toml)?;
-    // The agent's grok HOME is the workdir (see `spawn_grok_tick`), so the config
-    // above is the ONLY one it loads — never the global ~/.grok/config.toml's MCP
-    // servers or ~/.cursor/mcp.json (pyre-tracer). grok resolves credentials from
-    // <HOME>/.grok/auth.json, so seed the isolated home with a copy of the real one.
+    // Grok reads configuration and credentials from the isolated workdir.
     copy_grok_auth(workdir);
     Ok(())
 }
@@ -1033,16 +1064,8 @@ fn copy_grok_auth(workdir: &Path) {
 
 // ---- Claude Code backend spawn plumbing ----
 
-/// Build the `claude` argv (flags only — the prompt is fed on **stdin**, avoiding
-/// arg-length limits and the variadic `--tools` swallowing it) for one headless tick.
-/// Pure + unit-tested. Per `claude --help` v2.1.209: `--tools ""` disables
-/// ALL built-in tools (only the botc MCP tools remain); `--strict-mcp-config` +
-/// `--mcp-config` load ONLY our server.
-///
-/// claude has no `--max-turns` flag, so unlike grok (`--max-turns 12`) a claude tick
-/// is not turn-capped — it self-terminates when done. In practice both backends make
-/// a handful of tool calls per tick, so grok's cap rarely bites; equalizing would need
-/// `--max-budget-usd`, which the harness does not set.
+/// Claude reads the prompt from stdin. Strict MCP configuration limits
+/// discovery to the botc server.
 pub fn build_claude_tick_args(
     model: &str,
     workdir: &Path,
@@ -1089,6 +1112,7 @@ pub fn build_claude_tick_args(
 fn claude_env(cmd: &mut Command, iso_home: &Path) {
     cmd.env("HOME", iso_home)
         .env("CLAUDE_CONFIG_DIR", iso_home.join(".claude"))
+        .env_remove("OPENROUTER_API_KEY")
         .env_remove("XDG_CONFIG_HOME");
     for var in [
         "CLAUDECODE",
@@ -1163,7 +1187,7 @@ fn write_claude_mcp_config(
 ) -> std::io::Result<()> {
     let mcp_bin = resolve_agent_mcp_bin(cfg);
     let token_path = workdir.join("agent.token");
-    fs::write(&token_path, token)?;
+    write_agent_token(workdir, token)?;
     let role_s = match role {
         AgentRole::Host => "host",
         AgentRole::Player { .. } => "player",
@@ -1291,11 +1315,12 @@ pub fn build_grok_tick_args(
     args
 }
 
-/// Per-backend stream-line dispatch (grok arm calls the grok parsers).
+/// Per-backend stream-line dispatch.
 fn establishes_session_for(backend: Backend, line: &str) -> bool {
     match backend {
         Backend::Grok => stream_line_establishes_session(line),
         Backend::Claude => stream_line_establishes_session_claude(line),
+        Backend::OpenRouter => parse_openrouter_stream_line_usage(line).is_some(),
     }
 }
 
@@ -1303,6 +1328,7 @@ fn parse_usage_for(backend: Backend, line: &str) -> Option<TickUsage> {
     match backend {
         Backend::Grok => parse_stream_line_usage(line),
         Backend::Claude => parse_claude_stream_line_usage(line),
+        Backend::OpenRouter => parse_openrouter_stream_line_usage(line),
     }
 }
 
@@ -1310,7 +1336,44 @@ fn apply_event_for(backend: Backend, log: &Mutex<Vec<LogLine>>, line: &str) {
     match backend {
         Backend::Grok => apply_stream_event(log, line),
         Backend::Claude => apply_claude_stream_event(log, line),
+        Backend::OpenRouter => apply_openrouter_stream_event(log, line),
     }
+}
+
+fn configure_openrouter_command(bin: &Path, cfg: &HarnessConfig, agent: &LiveAgent) -> Command {
+    let role = match agent.config.role {
+        AgentRole::Host => "host",
+        AgentRole::Player { .. } => "player",
+    };
+    let mut cmd = Command::new(bin);
+    cmd.arg("--socket")
+        .arg(&cfg.socket_path)
+        .arg("--token-file")
+        .arg(agent.workdir.join("agent.token"))
+        .arg("--game-id")
+        .arg(agent.config.game_id.to_string())
+        .arg("--role")
+        .arg(role)
+        .arg("--openrouter-model")
+        .arg(&agent.config.model)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for var in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "GROK_API_KEY",
+        "XAI_API_KEY",
+        "OPENAI_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "MISTRAL_API_KEY",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
 }
 
 /// The single spawn seam: launch one headless tick for the seat's [`Backend`]. The
@@ -1337,6 +1400,7 @@ fn spawn_tick(
     let bin = match backend {
         Backend::Grok => cfg.grok_bin.clone(),
         Backend::Claude => cfg.claude_bin.clone(),
+        Backend::OpenRouter => resolve_agent_mcp_bin(cfg),
     };
     let mut cmd = match backend {
         Backend::Grok => {
@@ -1376,6 +1440,7 @@ fn spawn_tick(
             cmd.args(&args)
                 .env("HOME", &iso_home)
                 .env("GROK_HOME", &grok_dir)
+                .env_remove("OPENROUTER_API_KEY")
                 .env_remove("XDG_CONFIG_HOME")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -1384,6 +1449,7 @@ fn spawn_tick(
         Backend::Claude => {
             configure_claude_command(cfg, agent, &label, prompt, &session_id, session_started)
         }
+        Backend::OpenRouter => configure_openrouter_command(&bin, cfg, agent),
     };
 
     let mut child = match cmd.spawn() {
@@ -1409,12 +1475,11 @@ fn spawn_tick(
     let game_id = agent.config.game_id;
     let model = agent.config.model.clone();
     let agent_role_label = label.clone();
-    // grok exits 1 on normal --max-turns; gate resume on stream evidence of a
-    // real session (end / max_turns_reached), not process exit code.
+    // Backend-specific stream events indicate whether a session started.
     let session_established = Arc::new(AtomicBool::new(false));
     *running_flag.lock().unwrap() = true;
 
-    if let Some(stdout) = child.stdout.take() {
+    let stdout_reader = child.stdout.take().map(|stdout| {
         let log = Arc::clone(&log);
         let usage_slot = Arc::clone(&usage_slot);
         let established = Arc::clone(&session_established);
@@ -1429,8 +1494,7 @@ fn spawn_tick(
                 if let Some(tick) = parse_usage_for(backend, &line) {
                     let mut u = usage_slot.lock().unwrap();
                     u.record_tick(tick.clone());
-                    // Claude reports context in-stream (result.modelUsage); grok reads
-                    // signals.json post-exit in the waiter below. No-op for grok.
+                    // Claude reports context in-stream through result.modelUsage.
                     if backend == Backend::Claude {
                         if let Ok(v) = serde_json::from_str::<Value>(&line) {
                             if let Some(ctx) = claude_context_from_result(&v, &model) {
@@ -1458,8 +1522,8 @@ fn spawn_tick(
                 }
                 apply_event_for(backend, &log, &line);
             }
-        });
-    }
+        })
+    });
     if let Some(stderr) = child.stderr.take() {
         let log = Arc::clone(&agent.log);
         thread::spawn(move || {
@@ -1472,14 +1536,12 @@ fn spawn_tick(
         });
     }
 
-    // Claude reads its prompt from stdin (avoids arg-length limits and the variadic
-    // --tools swallowing a trailing positional). The stdout reader thread above is
-    // already draining, so this write cannot deadlock even for a large prompt.
-    if backend == Backend::Claude {
+    // Drain stdout concurrently while Claude and OpenRouter read the prompt.
+    if matches!(backend, Backend::Claude | Backend::OpenRouter) {
         if let Some(mut stdin) = child.stdin.take() {
             use std::io::Write;
             let _ = stdin.write_all(prompt.as_bytes());
-            // Dropping stdin closes it → claude stops waiting and runs the turn.
+            // Close stdin so the child receives EOF and begins the turn.
         }
     }
 
@@ -1492,6 +1554,12 @@ fn spawn_tick(
     let session_id_for_ctx = Arc::clone(&session_id_slot);
     thread::spawn(move || {
         let status = child_slot_w.wait_exit();
+        // Record the final completion's usage before allowing an OpenRouter reconnect.
+        if backend == Backend::OpenRouter {
+            if let Some(reader) = stdout_reader {
+                let _ = reader.join();
+            }
+        }
         // stdout reader may still be finishing; give it a brief moment.
         for _ in 0..10 {
             if session_established.load(Ordering::SeqCst) {
@@ -1519,7 +1587,7 @@ fn spawn_tick(
         if established {
             *session_started_flag.lock().unwrap() = true;
         } else if !was_started {
-            // No session was created (auth/spawn death) — next tick uses a fresh --session-id.
+            // Only unestablished sessions get a fresh ID.
             *session_id_slot.lock().unwrap() = uuid::Uuid::new_v4().to_string();
             regenerated = true;
         }
@@ -1746,6 +1814,60 @@ pub fn parse_claude_stream_line_usage(line: &str) -> Option<TickUsage> {
     claude_result_usage(&v)
 }
 
+/// OpenRouter prompt tokens include cache read and write tokens. Keep those
+/// buckets disjoint, while retaining reasoning as a subset of completion tokens.
+pub fn parse_openrouter_stream_line_usage(line: &str) -> Option<TickUsage> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v.get("type").and_then(Value::as_str) != Some("usage") {
+        return None;
+    }
+    let usage = v.get("usage")?;
+    let prompt = usage.get("prompt_tokens").and_then(Value::as_u64);
+    let output = usage.get("completion_tokens").and_then(Value::as_u64);
+    let total = usage.get("total_tokens").and_then(Value::as_u64);
+    if prompt.is_none() && output.is_none() && total.is_none() {
+        return None;
+    }
+    let prompt = prompt.unwrap_or(0);
+    let output = output.unwrap_or(0);
+    let cached = usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_creation = usage
+        .pointer("/prompt_tokens_details/cache_write_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let reasoning = usage
+        .pointer("/completion_tokens_details/reasoning_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = total.unwrap_or_else(|| prompt.saturating_add(output));
+    Some(TickUsage {
+        input_tokens: prompt.saturating_sub(cached).saturating_sub(cache_creation),
+        cache_read_input_tokens: cached,
+        cache_creation_input_tokens: cache_creation,
+        output_tokens: output,
+        reasoning_tokens: reasoning,
+        total_tokens: total,
+        num_turns: Some(1),
+    })
+}
+
+fn apply_openrouter_stream_event(log: &Mutex<Vec<LogLine>>, line: &str) {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    if v.get("type").and_then(Value::as_str) == Some("text") {
+        if let Some(text) = v.get("text").and_then(Value::as_str) {
+            let mut guard = log.lock().unwrap();
+            for line in text.lines() {
+                push_full_line(&mut guard, LineKind::Text, line.to_string());
+            }
+        }
+    }
+}
+
 /// A Claude session is resumable once its terminal `type:"result"` line lands
 /// (mirrors grok's `end`/`max_turns_reached`). The first `system`/`init` line is too
 /// eager — marking the session resumable mid-tick would wedge `--resume` on a kill.
@@ -1898,7 +2020,138 @@ pub fn sleep_ms(ms: u64) {
 mod tests {
     use super::*;
 
-    // ---- Claude stream-json parsers, against the committed fixture ----
+    #[test]
+    fn openrouter_usage_counts_disjoint_prompt_buckets_and_completion_once() {
+        let line = r#"{"type":"usage","usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150,"prompt_tokens_details":{"cached_tokens":60,"cache_write_tokens":10},"completion_tokens_details":{"reasoning_tokens":15}}}"#;
+        let tick = parse_usage_for(Backend::OpenRouter, line).unwrap();
+        assert_eq!(tick.input_tokens, 30);
+        assert_eq!(tick.cache_read_input_tokens, 60);
+        assert_eq!(tick.cache_creation_input_tokens, 10);
+        assert_eq!(tick.output_tokens, 50);
+        assert_eq!(tick.reasoning_tokens, 15);
+        assert_eq!(tick.total_tokens, 150);
+        assert_eq!(tick.num_turns, Some(1));
+
+        let line = r#"{"type":"usage","usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+        let next = parse_usage_for(Backend::OpenRouter, line).unwrap();
+        let mut usage = AgentUsage::default();
+        usage.record_tick(tick);
+        usage.record_tick(next);
+        assert_eq!(usage.game_total.total_tokens, 165);
+        assert_eq!(usage.ticks_with_usage, 2);
+        assert!(
+            parse_usage_for(Backend::OpenRouter, r#"{"type":"text","text":"hello"}"#).is_none()
+        );
+    }
+
+    #[test]
+    fn openrouter_text_events_display_each_line() {
+        let log = Mutex::new(Vec::new());
+        apply_event_for(
+            Backend::OpenRouter,
+            &log,
+            r#"{"type":"text","text":"hello\nworld"}"#,
+        );
+        apply_event_for(
+            Backend::OpenRouter,
+            &log,
+            r#"{"type":"usage","usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+        );
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].kind, LineKind::Text);
+        assert_eq!(log[0].text, "hello");
+        assert_eq!(log[1].text, "world");
+    }
+
+    #[test]
+    fn openrouter_backend_prepares_token_file_and_runner_command() {
+        let root = std::env::temp_dir().join(format!("botc-openrouter-{}", uuid::Uuid::new_v4()));
+        let cfg = HarnessConfig {
+            work_root: root.clone(),
+            socket_path: root.join("engine.sock"),
+            openrouter_models: vec!["openrouter/auto".into(), "provider/model".into()],
+            ..Default::default()
+        };
+        assert_eq!(Backend::Claude.cycle(1), Backend::OpenRouter);
+        assert_eq!(Backend::OpenRouter.cycle(1), Backend::Grok);
+        assert_eq!(Backend::Grok.cycle(-1), Backend::OpenRouter);
+        assert_eq!(cfg.default_model(Backend::OpenRouter), "openrouter/auto");
+        assert_eq!(cfg.models_for(Backend::OpenRouter), cfg.openrouter_models);
+
+        let pool = AgentPool::prepare(
+            &cfg,
+            vec![AgentConfig {
+                role: AgentRole::Player { seat: SeatId(2) },
+                backend: Backend::OpenRouter,
+                display_name: "P2".into(),
+                token: "test-token".into(),
+                game_id: 42,
+                model: "provider/model".into(),
+            }],
+        )
+        .unwrap();
+        let agent = &pool.agents[0];
+        let token_file = agent.workdir.join("agent.token");
+        assert_eq!(fs::read_to_string(&token_file).unwrap(), "test-token");
+        let cmd = configure_openrouter_command(Path::new("botc-agent-mcp"), &cfg, agent);
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "--socket",
+                cfg.socket_path.to_str().unwrap(),
+                "--token-file",
+                token_file.to_str().unwrap(),
+                "--game-id",
+                "42",
+                "--role",
+                "player",
+                "--openrouter-model",
+                "provider/model",
+            ]
+        );
+        assert!(cmd.get_envs().all(|(name, _)| name != "OPENROUTER_API_KEY"));
+        let removed: Vec<_> = cmd
+            .get_envs()
+            .filter_map(|(name, value)| value.is_none().then_some(name.to_str().unwrap()))
+            .collect();
+        assert!(removed.contains(&"XAI_API_KEY"));
+        assert!(removed.contains(&"ANTHROPIC_API_KEY"));
+        assert!(removed.contains(&"OPENAI_API_KEY"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_file_replacement_is_owner_only_and_does_not_follow_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("botc-token-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let token = dir.join("agent.token");
+        let target = dir.join("other.token");
+        fs::write(&target, "other-token").unwrap();
+        symlink(&target, &token).unwrap();
+        write_agent_token(&dir, "new-token").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "other-token");
+        assert_eq!(fs::read_to_string(&token).unwrap(), "new-token");
+        assert!(!fs::symlink_metadata(&token)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::metadata(&token).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o644)).unwrap();
+        write_agent_token(&dir, "replacement-token").unwrap();
+        assert_eq!(fs::read_to_string(&token).unwrap(), "replacement-token");
+        assert_eq!(
+            fs::metadata(&token).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     const CLAUDE_SUCCESS: &str = include_str!("testdata/claude_stream_success.jsonl");
 
@@ -2559,7 +2812,7 @@ Available models:
         )
         .unwrap();
 
-        // Inject a long-running child + waiter the same way spawn_grok_tick does.
+        // Match the child and waiter ownership in spawn_tick.
         let agent = &mut pool.agents[0];
         let child = Command::new("sleep")
             .arg("30")

@@ -3,12 +3,12 @@
 use std::collections::HashSet;
 use std::io::{self, Stdout};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
-    MouseEvent, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -51,12 +51,63 @@ enum FeedFilter {
 }
 
 /// One setup-screen session pick: which [`Backend`] runs the seat and on which model.
-/// A single struct (not parallel vectors) so backend and model can never desync, and
-/// the model is always kept within its backend's list.
+/// OpenRouter models can be entered directly.
 #[derive(Debug, Clone)]
 struct SeatChoice {
     backend: Backend,
     model: String,
+}
+
+#[derive(Default)]
+struct ModelPicker {
+    query: String,
+    selected: Option<usize>,
+}
+
+impl ModelPicker {
+    fn matches<'a>(&self, models: &'a [String]) -> Vec<&'a str> {
+        let query = self.query.to_ascii_lowercase();
+        models
+            .iter()
+            .filter(|m| m.to_ascii_lowercase().contains(&query))
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn choice(&self, models: &[String]) -> Option<String> {
+        if let Some(index) = self.selected {
+            return self.matches(models).get(index).map(|m| m.to_string());
+        }
+        let model = self.query.trim();
+        (models.iter().any(|id| id == model)
+            || (valid_openrouter_id(model) && self.matches(models).is_empty()))
+        .then(|| model.to_string())
+    }
+}
+
+fn valid_openrouter_id(model: &str) -> bool {
+    model.split_once('/').is_some_and(|(provider, id)| {
+        !provider.is_empty()
+            && !id.is_empty()
+            && !model
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+    })
+}
+
+fn openrouter_key_present() -> bool {
+    std::env::var("OPENROUTER_API_KEY").is_ok_and(|key| !key.trim().is_empty())
+}
+
+fn openrouter_presets(model: &str, models: &str) -> Vec<String> {
+    let mut presets = Vec::new();
+    for id in std::iter::once(model).chain(models.split(',')) {
+        let id = id.trim();
+        if valid_openrouter_id(id) && !presets.iter().any(|m| m == id) {
+            presets.push(id.to_string());
+        }
+    }
+    presets
 }
 
 struct App {
@@ -72,6 +123,11 @@ struct App {
     setup_roles: Vec<RoleAssignment>,
     /// Focused setup row: 0 = the player-count row; 1.. = Host, P0, P1, …
     setup_row: usize,
+    default_seat: SeatChoice,
+    model_picker: Option<ModelPicker>,
+    catalog_request: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
+    catalog_loaded: bool,
+    catalog_note: String,
     selected_agent: usize,
     status: String,
     store: SharedStore,
@@ -132,10 +188,31 @@ impl App {
             socket_path: work_root.join("engine.sock"),
             ..Default::default()
         };
-        // Populate the setup picker from `grok models` (CLI default becomes selected).
+        // Grok discovery supplies the choices for Grok seats.
         let models_note = cfg.load_models_from_grok();
         // Claude models are a curated static list (no `claude models` CLI).
         cfg.claude_models = load_claude_models();
+        let presets = openrouter_presets(
+            &std::env::var("OPENROUTER_MODEL").unwrap_or_default(),
+            &std::env::var("OPENROUTER_MODELS").unwrap_or_default(),
+        );
+        let preset = presets.first().cloned();
+        cfg.openrouter_models = presets;
+        if let Some(model) = &preset {
+            cfg.openrouter_model = model.clone();
+        }
+        if !cfg.openrouter_models.contains(&cfg.openrouter_model) {
+            cfg.openrouter_models.push(cfg.openrouter_model.clone());
+        }
+        let initial_backend = if preset.is_some() {
+            Backend::OpenRouter
+        } else {
+            Backend::Grok
+        };
+        let default_seat = SeatChoice {
+            backend: initial_backend,
+            model: cfg.default_model(initial_backend),
+        };
         let mcp_ok = agent_mcp_bin_ok(&cfg);
         let mcp_path = resolve_agent_mcp_bin_for_display(&cfg);
         let status = if mcp_ok {
@@ -154,14 +231,12 @@ impl App {
         let mut app = Self {
             focus: Focus::Setup,
             player_count,
-            // One pick per session (host + players), all starting grok on the CLI default.
-            seat_choices: vec![
-                SeatChoice {
-                    backend: Backend::Grok,
-                    model: cfg.model.clone(),
-                };
-                player_count + 1
-            ],
+            seat_choices: vec![default_seat.clone(); player_count + 1],
+            default_seat,
+            model_picker: None,
+            catalog_request: None,
+            catalog_loaded: false,
+            catalog_note: "Open model picker to fetch the live catalog.".into(),
             setup_roles: Vec::new(),
             setup_row: 0,
             selected_agent: 0,
@@ -193,13 +268,13 @@ impl App {
             results_public_cursor: 0,
             results_terminal_logged: false,
         };
-        // Draw an initial role assignment so the setup screen shows roles immediately,
-        // then let the balancer pick which eligible models fill those roles — booting
-        // straight into a balanced table instead of N copies of the CLI default (which
-        // typically has no completed games and so balances nothing). No-op, leaving the
-        // default picks in place, when nothing is eligible yet.
+        // Explicit model presets take precedence over the startup balancer.
         app.reroll_roles();
-        app.shuffle_models();
+        if preset.is_none() {
+            app.shuffle_models();
+        } else {
+            app.status = format!("All sessions: [openrouter] {}", app.cfg.openrouter_model);
+        }
         app
     }
 
@@ -240,9 +315,7 @@ impl App {
                 )
             })
             .collect();
-        // Seat identity lookup (`seat_choices[0]` is the Host, players are `1..=N`).
-        // Key by the composed node_key so balance history matches read_model_stats
-        // (grok stays bare; claude → "claude:<model>").
+        // Host occupies row zero. Use each player’s backend-qualified rating key.
         let node_keys: Vec<String> = seats
             .iter()
             .map(|id| {
@@ -260,10 +333,7 @@ impl App {
             crate::harness::balance::balanced_assignment(&seats, &models, &bag, &stats, &mut rng);
     }
 
-    /// The models the balancer may CHOOSE from: everything offered in the pickers
-    /// (grok's `grok models` + claude's curated list) that already has **≥1 completed
-    /// game**. A model with no valid games has no record to balance — pick it by hand
-    /// to give it a first game, after which it becomes eligible.
+    /// Models with an available backend and at least one completed game.
     fn eligible_models(
         &self,
         stats: &std::collections::HashMap<String, crate::harness::balance::ModelStats>,
@@ -272,7 +342,18 @@ impl App {
         for (backend, list) in [
             (Backend::Grok, &self.cfg.available_models),
             (Backend::Claude, &self.cfg.claude_models),
+            (Backend::OpenRouter, &self.cfg.openrouter_models),
         ] {
+            let available = match backend {
+                Backend::Grok => self.cfg.grok_bin.is_absolute() && self.cfg.grok_bin.exists(),
+                Backend::Claude => {
+                    self.cfg.claude_bin.is_absolute() && self.cfg.claude_bin.exists()
+                }
+                Backend::OpenRouter => openrouter_key_present(),
+            };
+            if !available {
+                continue;
+            }
             for m in list {
                 if stats.contains_key(&crate::harness::balance::node_key(backend.as_str(), m)) {
                     out.push(SeatChoice {
@@ -424,18 +505,13 @@ impl App {
 
     /// Setup ←/→: adjust the focused row. Row 0 changes the player count (the
     /// per-seat model list grows/shrinks with it, new rows on the default model);
-    /// rows 1.. cycle that session's model through `grok models`.
+    /// rows 1.. cycle that session's model through its backend picker.
     fn setup_adjust(&mut self, delta: i32) {
         if self.setup_row == 0 {
             let pc = self.player_count as i32 + delta;
             self.player_count = pc.clamp(5, 15) as usize;
-            self.seat_choices.resize(
-                self.player_count + 1,
-                SeatChoice {
-                    backend: Backend::Grok,
-                    model: self.cfg.model.clone(),
-                },
-            );
+            self.seat_choices
+                .resize(self.player_count + 1, self.default_seat.clone());
             // Roles are count-specific; redraw the assignment so the picker stays valid.
             self.reroll_roles();
             self.status = format!(
@@ -466,7 +542,99 @@ impl App {
         }
     }
 
+    fn open_model_picker(&mut self) {
+        self.model_picker = Some(ModelPicker::default());
+        if self.catalog_loaded || self.catalog_request.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.catalog_request = Some(rx);
+        self.catalog_note = "Loading OpenRouter catalog...".into();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::harness::openrouter::list_models());
+        });
+    }
+
+    fn poll_catalog(&mut self) {
+        let Some(rx) = &self.catalog_request else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("catalog worker disconnected".into()),
+        };
+        self.catalog_request = None;
+        match result {
+            Ok(models) => {
+                let count = models.len();
+                let mut known: HashSet<String> =
+                    self.cfg.openrouter_models.iter().cloned().collect();
+                self.cfg.openrouter_models.extend(
+                    models
+                        .into_iter()
+                        .filter(|model| known.insert(model.clone())),
+                );
+                self.catalog_loaded = true;
+                self.catalog_note = format!("{count} catalog models loaded.");
+            }
+            Err(error) => {
+                self.catalog_note = format!("Catalog unavailable: {error}. Reopen to retry.");
+            }
+        }
+    }
+
+    fn on_model_picker_key(&mut self, code: KeyCode) {
+        let Some(picker) = &mut self.model_picker else {
+            return;
+        };
+        match code {
+            KeyCode::Esc => self.model_picker = None,
+            KeyCode::Enter | KeyCode::Tab => {
+                let model = if code == KeyCode::Tab {
+                    let id = picker.query.trim();
+                    valid_openrouter_id(id).then(|| id.to_string())
+                } else {
+                    picker.choice(&self.cfg.openrouter_models)
+                };
+                if let Some(model) = model {
+                    if !self.cfg.openrouter_models.contains(&model) {
+                        self.cfg.openrouter_models.push(model.clone());
+                    }
+                    self.seat_choices[self.setup_row - 1].model = model.clone();
+                    self.status = format!("Selected [openrouter] {model}");
+                    self.model_picker = None;
+                } else {
+                    self.status =
+                        "Choose a match with ↓ and Enter, or Tab to use the typed provider/model ID.".into();
+                }
+            }
+            KeyCode::Down => {
+                let count = picker.matches(&self.cfg.openrouter_models).len();
+                if count > 0 {
+                    picker.selected = Some(picker.selected.map_or(0, |i| (i + 1).min(count - 1)));
+                }
+            }
+            KeyCode::Up => {
+                picker.selected = picker.selected.and_then(|i| i.checked_sub(1));
+            }
+            KeyCode::Backspace => {
+                picker.query.pop();
+                picker.selected = None;
+            }
+            KeyCode::Char(ch) => {
+                picker.query.push(ch);
+                picker.selected = None;
+            }
+            _ => {}
+        }
+    }
+
     fn on_key(&mut self, code: KeyCode) {
+        if self.model_picker.is_some() {
+            self.on_model_picker_key(code);
+            return;
+        }
         match code {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             // Setup: ↑/↓ move the focused row (row 0 = player count; 1.. = one
@@ -500,8 +668,11 @@ impl App {
             KeyCode::Char('s') | KeyCode::Char('S') if self.focus == Focus::Setup => {
                 self.shuffle_models();
             }
-            // Cycle the focused seat's backend (grok ↔ claude); snap model to that
-            // backend's default so the pick is always valid.
+            KeyCode::Char('/') if self.focus == Focus::Setup && self.setup_row >= 1 => {
+                if self.seat_choices[self.setup_row - 1].backend == Backend::OpenRouter {
+                    self.open_model_picker();
+                }
+            }
             KeyCode::Char('b') | KeyCode::Char('B') if self.focus == Focus::Setup => {
                 if self.setup_row >= 1 {
                     let idx = self.setup_row - 1;
@@ -528,6 +699,7 @@ impl App {
                     for slot in self.seat_choices.iter_mut() {
                         *slot = src.clone();
                     }
+                    self.default_seat = src.clone();
                     self.status = format!("ALL sessions: [{}] {}", src.backend.as_str(), src.model);
                 }
             }
@@ -612,6 +784,28 @@ impl App {
             self.status = "Already launched — restart the TUI for a new table.".into();
             return;
         }
+        if self.seat_choices.len() != self.player_count + 1 {
+            self.status = "Seat configuration is incomplete.".into();
+            return;
+        }
+        if self
+            .seat_choices
+            .iter()
+            .any(|c| c.backend == Backend::OpenRouter)
+        {
+            if !openrouter_key_present() {
+                self.status = "OpenRouter requires OPENROUTER_API_KEY in the environment.".into();
+                return;
+            }
+            if self.seat_choices.iter().any(|c| {
+                c.backend == Backend::OpenRouter
+                    && !self.cfg.openrouter_models.contains(&c.model)
+                    && !valid_openrouter_id(&c.model)
+            }) {
+                self.status = "Enter a valid OpenRouter model ID with /.".into();
+                return;
+            }
+        }
         // Refuse to launch without a real botc-agent-mcp binary.
         if !agent_mcp_bin_ok(&self.cfg) {
             let p = resolve_agent_mcp_bin_for_display(&self.cfg);
@@ -630,7 +824,7 @@ impl App {
             let bin = &self.cfg.claude_bin;
             if !(bin.is_absolute() && bin.exists()) {
                 self.status = format!(
-                    "claude backend selected but `claude` was not found ({}). Install Claude Code or switch the seat to grok (b).",
+                    "claude backend selected but `claude` was not found ({}). Install Claude Code or press b to change backends.",
                     bin.display()
                 );
                 return;
@@ -755,16 +949,7 @@ impl App {
         );
 
         // Per-session backend+model from the setup picker (index 0 = host, 1+i = P{i}).
-        // Fall back to the default grok model if the picks are out of sync.
-        let choice_for = |slot: usize| -> SeatChoice {
-            self.seat_choices
-                .get(slot)
-                .cloned()
-                .unwrap_or_else(|| SeatChoice {
-                    backend: Backend::Grok,
-                    model: self.cfg.model.clone(),
-                })
-        };
+        let choice_for = |slot: usize| -> SeatChoice { self.seat_choices[slot].clone() };
         let host_choice = choice_for(0);
         let mut configs = vec![AgentConfig {
             role: AgentRole::Host,
@@ -1421,7 +1606,12 @@ impl TerminalGuard {
             Err(e) => {
                 let _ = disable_raw_mode();
                 let mut out = io::stdout();
-                let _ = execute!(out, DisableMouseCapture, LeaveAlternateScreen);
+                let _ = execute!(
+                    out,
+                    DisableBracketedPaste,
+                    DisableMouseCapture,
+                    LeaveAlternateScreen
+                );
                 Err(e)
             }
         }
@@ -1431,7 +1621,12 @@ impl TerminalGuard {
         let mut stdout = io::stdout();
         // Capture mouse so the terminal delivers wheel/trackpad as Event::Mouse
         // (which we ignore) instead of synthesizing Enter/Space/arrow keypresses.
-        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )?;
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
         Ok(Self {
@@ -1452,6 +1647,7 @@ impl TerminalGuard {
         let _ = disable_raw_mode();
         let _ = execute!(
             self.terminal.backend_mut(),
+            DisableBracketedPaste,
             DisableMouseCapture,
             LeaveAlternateScreen
         );
@@ -1471,7 +1667,12 @@ fn install_panic_hook() {
         // Best-effort restore before printing the panic (stdout may be alt screen).
         let _ = disable_raw_mode();
         let mut out = io::stdout();
-        let _ = execute!(out, DisableMouseCapture, LeaveAlternateScreen);
+        let _ = execute!(
+            out,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
         prev(info);
     }));
 }
@@ -1498,6 +1699,7 @@ pub fn run_tui() -> io::Result<()> {
     );
 
     let result = loop {
+        app.poll_catalog();
         guard.terminal_mut().draw(|f| draw(f, &mut app))?;
         if app.should_quit {
             break Ok(());
@@ -1521,7 +1723,13 @@ pub fn run_tui() -> io::Result<()> {
                     }
                 }
                 Event::Mouse(m) => app.on_mouse(m),
-                Event::Resize(_, _) | Event::FocusGained | Event::FocusLost | Event::Paste(_) => {}
+                Event::Paste(text) => {
+                    if let Some(picker) = &mut app.model_picker {
+                        picker.query.push_str(text.trim());
+                        picker.selected = None;
+                    }
+                }
+                Event::Resize(_, _) | Event::FocusGained | Event::FocusLost => {}
             }
         }
         // Idle wait so we don't busy-spin when the queue is empty.
@@ -1612,6 +1820,10 @@ fn role_style(c: Character) -> Style {
 }
 
 fn draw_setup(f: &mut Frame, area: Rect, app: &App) {
+    if let Some(picker) = &app.model_picker {
+        draw_model_picker(f, area, app, picker);
+        return;
+    }
     let mcp = resolve_agent_mcp_bin_for_display(&app.cfg);
     let mcp_note = if agent_mcp_bin_ok(&app.cfg) {
         "ok"
@@ -1643,7 +1855,7 @@ fn draw_setup(f: &mut Frame, area: Rect, app: &App) {
 
     // One row per session: Host, P0, P1, … each showing seat · role · model.
     lines.push(Line::from(Span::styled(
-        "  Seat · role · [backend] model   (←/→ model · b backend · a apply-all · r roles→models · s models→roles)",
+        "  Seat · role · [backend] model   (←/→ model · b backend · / OpenRouter search · a apply-all)",
         dim,
     )));
     for slot in 0..=app.player_count {
@@ -1697,7 +1909,6 @@ fn draw_setup(f: &mut Frame, area: Rect, app: &App) {
     }
 
     lines.push(Line::raw(""));
-    // Show the model list for the focused seat's backend (grok vs claude).
     let focus_backend = app
         .setup_row
         .checked_sub(1)
@@ -1705,18 +1916,30 @@ fn draw_setup(f: &mut Frame, area: Rect, app: &App) {
         .map(|c| c.backend)
         .unwrap_or(Backend::Grok);
     let focus_models = app.cfg.models_for(focus_backend);
-    lines.push(Line::from(Span::styled(
-        format!(
-            "  {} models: {}",
-            focus_backend.as_str(),
-            if focus_models.is_empty() {
-                "(none found)".to_string()
+    if focus_backend == Backend::OpenRouter {
+        lines.push(Line::raw(format!(
+            "  OpenRouter: {} models · / search or type an ID · API key {}",
+            focus_models.len(),
+            if openrouter_key_present() {
+                "set"
             } else {
-                focus_models.join(" · ")
+                "missing"
             }
-        ),
-        dim,
-    )));
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {} models: {}",
+                focus_backend.as_str(),
+                if focus_models.is_empty() {
+                    "(none found)".to_string()
+                } else {
+                    focus_models.join(" · ")
+                }
+            ),
+            dim,
+        )));
+    }
     lines.push(Line::raw(""));
     lines.push(Line::raw(format!(
         "  Grok binary: {}",
@@ -1736,7 +1959,7 @@ fn draw_setup(f: &mut Frame, area: Rect, app: &App) {
     )));
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(
-        "  Controls:  ↑/↓ row · ←/→ change · b backend · a apply→all · r reroll roles (balance vs models) · s shuffle models (balance vs roles)",
+        "  Controls:  ↑/↓ row · ←/→ change · b backend · / OpenRouter model · a apply→all · r reroll roles (balance vs models) · s shuffle models (balance vs roles)",
         dim,
     )));
     lines.push(Line::from(Span::styled(
@@ -1757,6 +1980,44 @@ fn draw_setup(f: &mut Frame, area: Rect, app: &App) {
         .block(Block::default().borders(Borders::ALL).title("setup"))
         .wrap(Wrap { trim: false });
     f.render_widget(p, area);
+}
+
+fn draw_model_picker(f: &mut Frame, area: Rect, app: &App, picker: &ModelPicker) {
+    let current = &app.seat_choices[app.setup_row - 1].model;
+    let matches = picker.matches(&app.cfg.openrouter_models);
+    let visible = area.height.saturating_sub(8) as usize;
+    let offset = picker
+        .selected
+        .map_or(0, |i| (i + 1).saturating_sub(visible));
+    let mut lines = vec![
+        Line::raw(format!("Current: {current}")),
+        Line::raw("↑/↓ select + Enter · Tab use typed provider/model · Esc cancel"),
+        Line::raw(&app.catalog_note),
+        Line::raw(format!("Search / model ID: {}_", picker.query)),
+        Line::raw(format!("{} matches", matches.len())),
+        Line::raw(""),
+    ];
+    for (index, model) in matches.iter().enumerate().skip(offset).take(visible) {
+        let selected = picker.selected == Some(index);
+        lines.push(Line::from(Span::styled(
+            format!("{} {model}", if selected { "▶" } else { " " }),
+            if selected {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            },
+        )));
+    }
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("OpenRouter models"),
+        ),
+        area,
+    );
 }
 
 /// Left monitor pane: agents + grimoire fused per seat, plus a live nomination tracker.
@@ -2333,6 +2594,63 @@ pub fn stream_scroll_y(row_count: usize, view_h: usize, scroll_from_bottom: usiz
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn openrouter_picker_preserves_custom_model_id() {
+        let models = vec![
+            "provider/model".to_string(),
+            "provider/model:free".to_string(),
+        ];
+        let mut picker = ModelPicker {
+            query: "other/provider-model:variant".into(),
+            selected: None,
+        };
+        assert_eq!(
+            picker.choice(&models).as_deref(),
+            Some("other/provider-model:variant")
+        );
+        picker.query = "provider/MODEL".into();
+        assert_eq!(picker.matches(&models).len(), 2);
+        picker.selected = Some(1);
+        assert_eq!(
+            picker.choice(&models).as_deref(),
+            Some("provider/model:free")
+        );
+        picker.selected = None;
+        for query in [
+            "invalid whitespace",
+            "provider",
+            "provider/",
+            "/model",
+            "provider/mo",
+        ] {
+            picker.query = query.into();
+            assert_eq!(picker.choice(&models), None);
+        }
+        picker.query = "NewProvider/Model:Custom".into();
+        assert_eq!(
+            picker.choice(&models).as_deref(),
+            Some("NewProvider/Model:Custom")
+        );
+        picker.query = "exact-alias".into();
+        assert_eq!(
+            picker.choice(&["exact-alias".into()]).as_deref(),
+            Some("exact-alias")
+        );
+    }
+
+    #[test]
+    fn openrouter_presets_keep_explicit_default_and_variants() {
+        assert_eq!(
+            openrouter_presets(
+                "vendor/model:free",
+                "other/model, vendor/model:free, , vendor/model:exact"
+            ),
+            vec!["vendor/model:free", "other/model", "vendor/model:exact"]
+        );
+        assert_eq!(openrouter_presets("", "vendor/model"), vec!["vendor/model"]);
+        assert!(openrouter_presets("", "").is_empty());
+    }
 
     #[test]
     fn point_in_rect_hit_test() {

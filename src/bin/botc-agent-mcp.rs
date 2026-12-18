@@ -1,6 +1,6 @@
-//! Stdio MCP proxy: binds a single host/player token and forwards tools to the harness socket.
+//! Token-bound tool proxy for stdio clients and OpenRouter sessions.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 use botc_mcp::harness::proxy_acl;
 use botc_mcp::harness::socket::SocketClient;
 use botc_mcp::mcp_server;
+
+mod openrouter;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -25,6 +27,9 @@ struct Args {
     /// `host` or `player` (default player).
     #[arg(long, default_value = "player")]
     role: String,
+    /// Run a player or Storyteller with the specified OpenRouter chat model.
+    #[arg(long, requires = "game_id")]
+    openrouter_model: Option<String>,
 }
 
 fn main() {
@@ -49,6 +54,29 @@ fn main() {
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
+    if let Some(model) = &args.openrouter_model {
+        let mut kickoff = String::new();
+        let result = stdin
+            .lock()
+            .read_to_string(&mut kickoff)
+            .map_err(|_| "could not read kickoff prompt".to_string())
+            .and_then(|_| {
+                openrouter::run(
+                    &mut client,
+                    &token,
+                    args.game_id,
+                    is_host,
+                    model,
+                    &kickoff,
+                    &mut stdout,
+                )
+            });
+        if let Err(error) = result {
+            eprintln!("botc-agent-mcp: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(l) => l,

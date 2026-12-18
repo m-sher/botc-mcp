@@ -1,4 +1,4 @@
-//! System / kickoff prompts for headless player and host agents (grok or claude).
+//! Kickoff and scheduled turn prompts for players and the Storyteller.
 
 use crate::game::SeatId;
 use crate::harness::scheduler::{HostTask, PlayerTask};

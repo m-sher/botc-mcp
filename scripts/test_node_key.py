@@ -34,12 +34,16 @@ def main() -> None:
             "claude namespaced",
         )
         check(node_key("claude", "x") != node_key("grok", "x"), "claude != grok same model")
+        check(
+            node_key("openrouter", "provider/model:free") == "openrouter:provider/model:free",
+            "OpenRouter keeps its provider and routing suffix",
+        )
         # Empty model → "" (skipped by callers).
         check(node_key("claude", "") == "", "empty model → empty")
         check(node_key(None, None) == "", "None → empty")
 
     # rate_models and model_aliases must agree on every case.
-    for backend in ("", "grok", "claude", "codex", None):
+    for backend in ("", "grok", "claude", "codex", "openrouter", None):
         for model in ("", "m", "grok-build", "claude-opus-4-8", None):
             check(
                 rate_key(backend, model) == alias_key(backend, model),
