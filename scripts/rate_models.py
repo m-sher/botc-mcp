@@ -31,10 +31,11 @@ LEVEL_SIGMA = 350.0  # soft prior σ (Elo) around INIT
 
 def load_game_ends(path: Path) -> list[dict]:
     ends = []
+    starts = {}
     try:
         text = path.read_text()
-    except FileNotFoundError:
-        return []
+    except OSError as exc:
+        raise SystemExit(f"cannot read results log {path}: {exc}") from exc
     for i, line in enumerate(text.splitlines(), 1):
         line = line.strip()
         if not line:
@@ -46,7 +47,20 @@ def load_game_ends(path: Path) -> list[dict]:
             if i == text.count("\n") + (0 if text.endswith("\n") else 1):
                 break
             raise SystemExit(f"bad JSONL at {path}:{i}: {exc}") from exc
-        if rec.get("event") == "game_end" and rec.get("seats"):
+        event, run = rec.get("event"), rec.get("run_id")
+        if event == "game_start" and run:
+            starts[run] = {
+                s["seat"]: s.get("character_type")
+                for s in rec.get("seats") or [] if "seat" in s
+            }
+        elif event == "game_abort":
+            starts.pop(run, None)
+        elif event == "game_end" and rec.get("seats"):
+            # Recover assignments for legacy games without changing final roles.
+            assigned = starts.pop(run, {})
+            for seat in rec["seats"]:
+                if not seat.get("starting_character_type") and seat.get("seat") in assigned:
+                    seat["starting_character_type"] = assigned[seat["seat"]]
             ends.append(rec)
     return ends
 
@@ -114,7 +128,7 @@ def build_contests(
             team = (s.get("team") or "").strip()
             if team in matrix[m]:
                 matrix[m][team] += 1
-            ctype = (s.get("character_type") or "").strip()
+            ctype = (s.get("starting_character_type") or s.get("character_type") or "").strip()
             if ctype in matrix[m]:
                 matrix[m][ctype] += 1
         nwin, nlose = sum(win_ct.values()), sum(los_ct.values())
