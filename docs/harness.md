@@ -80,11 +80,27 @@ conditions to players. The local host still manages day progression.
 
 Local seats use the same scheduled turns and tool permissions as OpenRouter.
 They send prompts to the loopback server directly, without a provider key.
-The runner requests JSON with thinking disabled, a 32,768 token context and
-up to 1,536 generated tokens per action. Use a model that supports JSON output
+The runner requests JSON with thinking disabled, a context of 24,576 tokens,
+a batch size of 128 and up to 512 generated tokens per action. It asks Ollama
+to unload the model after 30 seconds of inactivity. Use a model that supports JSON output
 and fits in local memory. The stream panel displays action text and the usage
 log records the server's prompt and completion counts. Morning guesses stay
 private. Local models have their own rating keys such as `ollama:qwen3.5:9b`.
+
+#### GPU load
+
+All local game seats under the same Linux account share one inference slot
+through `~/.cache/botc-mcp/ollama.lock`. Each request sets a cooldown of twice its
+duration, bounded between 3 and 15 seconds. Idle time counts toward the
+cooldown. The previous seat can submit its action immediately.
+Long queues can use up the 120-second morning window.
+
+Before each request the runner checks the highest GPU temperature reported
+by `nvidia-smi` when available. At 70°C or above it waits for a reading of
+65°C or below, checking every five seconds while the turn is current.
+If the initial reading is unavailable, time limits still apply. These checks
+leave running requests, other apps, power settings and fan controls alone.
+GPU power and fan speed can still spike during a request.
 
 ### OpenRouter
 

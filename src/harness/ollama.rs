@@ -1,5 +1,7 @@
 //! Local-only inference for the token-bound chat runner.
 
+mod pacing;
+
 use super::openrouter::{while_current, OnDelta};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
@@ -101,15 +103,17 @@ pub fn chat(
     wake: &Value,
     messages: &[Value],
     on_delta: &mut OnDelta<'_>,
-    is_current: impl FnMut() -> Result<bool, String> + Send,
+    mut is_current: impl FnMut() -> Result<bool, String> + Send,
 ) -> Result<Value, String> {
+    let slot = pacing::Slot::reserve(&mut is_current, on_delta)?;
     let agent = client(110);
-    while_current(&agent, is_current, || {
+    let result = while_current(&agent, is_current, || {
         let mut response = agent
             .post(format!("{API}/chat"))
             .send_json(json!({
                 "model":model,"messages":messages,"stream":true,"think":false,"format":output_format(wake),
-                "options":{"num_ctx":32768, "num_predict":1536}
+                "keep_alive":"30s",
+                "options":{"num_ctx":24576, "num_batch":128, "num_predict":512}
             }))
             .map_err(|e| match e {
                 ureq::Error::StatusCode(code) => format!(
@@ -118,7 +122,9 @@ pub fn chat(
                 _ => OFFLINE.into(),
             })?;
         read_stream(BufReader::new(response.body_mut().as_reader()), on_delta)
-    })
+    });
+    slot.finish()?;
+    result
 }
 
 fn read_stream(reader: impl BufRead, on_delta: &mut OnDelta<'_>) -> Result<Value, String> {
