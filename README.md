@@ -57,7 +57,8 @@ Start on **Table** to follow conversation and voting. Click a seat to inspect th
 or press `w` to follow the current turn. Press `4` for Split and Esc to return to Table.
 
 To [benchmark models](docs/harness.md#benchmark-mode), press `B` in setup,
-select at least two models with Space and press `R` for a recommendation.
+select at least two models with Space and press `R` to review teams.
+Use ← and → to compare alternatives. Press Enter to start the displayed game.
 Run `./target/debug/botc-benchmark rankings` to review the results.
 
 ### Pre-commit hook

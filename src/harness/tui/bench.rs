@@ -31,7 +31,6 @@ impl SeatChoice {
 enum Page {
     #[default]
     Pool,
-    Choices,
     Preview,
     Rankings,
 }
@@ -42,6 +41,7 @@ pub(super) struct Panel {
     cfg: bm::Config,
     page: Page,
     filter: String,
+    selected_only: bool,
     edit: Option<(char, String)>,
     row: usize,
     choice: usize,
@@ -143,7 +143,8 @@ impl Panel {
         if !self.has_router(model) {
             self.toggle(format!("openrouter:{model}"), false);
         }
-        self.filter = model.into();
+        self.filter.clear();
+        self.selected_only = true;
         self.row = 0;
     }
     fn edit_done(&mut self, k: char, s: String) -> Result<(), String> {
@@ -151,6 +152,7 @@ impl Panel {
         let err = |_| "Enter a nonnegative integer".to_string();
         match k {
             '/' => {
+                self.selected_only = false;
                 self.filter = s.into();
                 self.row = 0;
             }
@@ -213,7 +215,14 @@ impl App {
             .filter(|e| e.0 == '/')
             .map_or(&b.filter, |e| &e.1)
             .to_lowercase();
-        keys.retain(|k| !k.is_empty() && k.to_lowercase().contains(&query));
+        keys.retain(|k| {
+            !k.is_empty()
+                && k.to_lowercase().contains(&query)
+                && (!b.selected_only
+                    || b.edit.is_some()
+                    || b.cfg.models.contains(k)
+                    || b.cfg.anchor.as_ref() == Some(k))
+        });
         keys
     }
     fn fresh_setup(&mut self) {
@@ -286,12 +295,13 @@ impl App {
                 }
                 b.report = report;
                 b.proposals = choices;
+                b.choice = 0;
                 b.row = 0;
                 b.note.clear();
                 b.page = if b.proposals.is_empty() {
                     Page::Rankings
                 } else {
-                    Page::Choices
+                    Page::Preview
                 };
             }
             Err(e) => b.note = e,
@@ -336,11 +346,6 @@ impl App {
             KeyCode::Esc => {
                 match b.page {
                     Page::Pool => b.visible = false,
-                    Page::Preview => {
-                        b.page = Page::Choices;
-                        b.row = b.choice;
-                        return;
-                    }
                     _ => b.page = Page::Pool,
                 }
                 b.row = 0;
@@ -348,14 +353,12 @@ impl App {
             KeyCode::Up => b.row = b.row.saturating_sub(1),
             KeyCode::Down => b.row += 1,
             KeyCode::Char('M') => b.analyze(true, false),
-            KeyCode::Char('R') => b.analyze(false, false),
+            KeyCode::Char('R' | 'r') => b.analyze(false, false),
             KeyCode::Char('L') => b.analyze(false, true),
-            KeyCode::Enter if b.page == Page::Choices => {
-                if b.row < b.proposals.len() {
-                    b.choice = b.row;
-                    b.page = Page::Preview;
-                    b.row = 0;
-                }
+            KeyCode::Left | KeyCode::Right if b.page == Page::Preview => {
+                let total = b.proposals.len();
+                b.choice = (b.choice + if key == KeyCode::Right { 1 } else { total - 1 }) % total;
+                b.row = 0;
             }
             KeyCode::Enter if b.page == Page::Preview => {
                 if !results_log::enabled() {
@@ -385,7 +388,18 @@ impl App {
                 }
             }
             _ if b.page == Page::Pool => match key {
-                KeyCode::Char('C') => self.fetch_catalog(),
+                KeyCode::Char('I' | 'i') => b.cfg.allow_subset = !b.cfg.allow_subset,
+                KeyCode::Tab => {
+                    b.selected_only = !b.selected_only;
+                    b.filter.clear();
+                    b.row = 0;
+                }
+                KeyCode::Char('C') => {
+                    b.selected_only = false;
+                    b.filter.clear();
+                    b.row = 0;
+                    self.fetch_catalog()
+                }
                 KeyCode::Char('+') => self.open_model_picker(),
                 KeyCode::Char(k @ ('/' | 'N' | '#' | '$')) => b.edit = Some((k, String::new())),
                 KeyCode::Enter | KeyCode::Char(' ' | 'A') => {
@@ -402,28 +416,6 @@ impl App {
 fn lines(b: &Panel) -> Vec<String> {
     match b.page {
         Page::Pool => unreachable!(),
-        Page::Choices => b
-            .proposals
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                format!(
-                    "{}  {:2} seats   +{:.5} bits   Good {:4.1}%   {} searched  {}",
-                    i + 1,
-                    p.table.len(),
-                    p.bits,
-                    p.good * 100.,
-                    p.tried,
-                    if p.reverse_of.is_some() {
-                        "Reversed teams"
-                    } else if i == 0 {
-                        "Recommended"
-                    } else {
-                        ""
-                    }
-                )
-            })
-            .collect(),
         Page::Preview => {
             let p = &b.proposals[b.choice];
             let mut v = vec![format!(
@@ -434,6 +426,16 @@ fn lines(b: &Panel) -> Vec<String> {
                     .map_or("unknown".into(), |[l, h]| format!("${l:.3}–${h:.3}"))
             )];
             v.extend(p.warnings.iter().map(|w| format!("! {w}")));
+            for m in &b.cfg.models {
+                if !p.table.iter().any(|s| s.model == *m) {
+                    v.push(format!("! Sitting out this game · {m}"));
+                }
+            }
+            v.extend(p.why.lines().map(str::to_owned));
+            v.push(format!(
+                "Seat assignments · Good win estimate {:.0}%",
+                p.good * 100.
+            ));
             for (i, s) in p.table.iter().enumerate() {
                 v.push(format!(
                     "P{i:<2} {:?}  {:<23} {}",
@@ -449,7 +451,11 @@ fn lines(b: &Panel) -> Vec<String> {
                 "Bluffs {:?} · Red herring {:?} · Seed {}",
                 p.bluffs, p.herring, p.seed
             ));
-            v.extend(p.why.split(", ").map(str::to_string));
+            v.push(format!(
+                "Expected reduction in ranking uncertainty · {:.4} bits per pair",
+                p.bits
+            ));
+            v.push(format!("Compared {} lineups. Higher gain means the result tells us more about who ranks above whom.",p.tried));
             v
         }
         Page::Rankings => {
@@ -521,10 +527,14 @@ fn lines(b: &Panel) -> Vec<String> {
 pub(super) fn draw(f: &mut Frame, app: &mut App) {
     let keys = (app.bench.page == Page::Pool).then(|| app.bench_models());
     let b = &mut app.bench;
-    let block = panel("Benchmark   /   Engine Storyteller");
+    let block = panel(match b.page {
+        Page::Pool => "Benchmark   1/2   Choose models",
+        Page::Preview => "Benchmark   2/2   Review game",
+        Page::Rankings => "Benchmark   Rankings",
+    });
     let area = block.inner(f.area());
     f.render_widget(block, f.area());
-    let [head, sub, body, note, foot] = Layout::vertical([
+    let [head, sub, mut body, note, mut foot] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(1),
@@ -533,28 +543,55 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     ])
     .areas(area);
     let mut rows = if let Some(keys) = keys {
+        let n = b.cfg.models.len();
+        let mode = if b.cfg.allow_subset {
+            "Subset allowed"
+        } else {
+            "All play"
+        };
+        let sizes = b
+            .cfg
+            .sizes
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join("/");
         ui::text(
             f,
             head,
-            format!(
-                "{} targets · Anchor {} · {:?} seats · Warnings #{}  ${}",
-                b.cfg.models.len(),
-                b.cfg.anchor.as_deref().unwrap_or("none"),
-                b.cfg.sizes,
-                b.cfg.requests.map_or("—".into(), |v| v.to_string()),
-                b.cfg.dollars.map_or("—".into(), |v| v.to_string())
-            ),
+            format!("{n} selected · {mode} · {sizes} seats · N change seats · I change rule"),
             Color::Cyan,
         );
         ui::text(
             f,
             sub,
-            format!(
-                "Space select · A anchor · + search OpenRouter · C catalog · / filter [{}]",
-                b.filter
-            ),
+            "Space select/remove · A anchor · / filter · C catalog · # $ warnings",
             Color::White,
         );
+        if !b.selected_only && n > 0 {
+            let limit = (body.height as usize / 2).max(1);
+            let visible = n.min(limit);
+            for (i, model) in b.cfg.models.iter().enumerate().take(visible) {
+                let label = if i + 1 == visible && n > visible {
+                    format!("+ {} more · Tab to see selected", n - i)
+                } else {
+                    format!("✓ {model}")
+                };
+                ui::text(f, ui::row(body, i as u16), label, Color::Green);
+            }
+            body.y += visible as u16;
+            body.height -= visible as u16;
+        }
+        let title = if b.selected_only {
+            "Selected models · Tab returns to catalog".into()
+        } else if b.filter.is_empty() {
+            format!("Available models ({}) · Tab shows selected", keys.len())
+        } else {
+            format!("Matches for {} · / change filter", b.filter)
+        };
+        ui::text(f, ui::row(body, 0), title, Color::Cyan);
+        body.y += 1;
+        body.height -= 1;
         keys.into_iter()
             .map(|k| {
                 format!(
@@ -569,6 +606,44 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
                 )
             })
             .collect()
+    } else if b.page == Page::Preview {
+        let p = &b.proposals[b.choice];
+        let label = if p.reverse_of.is_some() {
+            "Reversed teams"
+        } else if b.choice == 0 {
+            "Recommended"
+        } else {
+            "Alternative"
+        };
+        let playing = b
+            .cfg
+            .models
+            .iter()
+            .filter(|m| p.table.iter().any(|s| s.model == **m))
+            .count();
+        ui::text(
+            f,
+            head,
+            format!(
+                "{label} {}/{} · {} seats · {playing}/{} selected models playing",
+                b.choice + 1,
+                b.proposals.len(),
+                p.table.len(),
+                b.cfg.models.len()
+            ),
+            Color::Cyan,
+        );
+        ui::text(
+            f,
+            sub,
+            if b.choice == 0 && p.reverse_of.is_none() {
+                "Best for learning who ranks higher · ← → compare lineups"
+            } else {
+                "← → compare lineups · ↑ ↓ scroll to inspect roles"
+            },
+            Color::White,
+        );
+        lines(b)
     } else {
         let e = number(&b.report["entropy"]);
         let targets = |report: &Value| {
@@ -596,13 +671,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         ui::text(
             f,
             sub,
-            match b.page {
-                Page::Preview => {
-                    "Review assignments · Enter launches one game · Hosted calls may incur charges"
-                }
-                Page::Choices => "Expected rank information per game · ↑↓ choose · Enter preview",
-                _ => "Rankings by expected place · ↑↓ scroll",
-            },
+            "Rankings by expected place · ↑↓ scroll",
             Color::White,
         );
         lines(b)
@@ -620,10 +689,17 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             .collect();
     }
     if rows.is_empty() {
-        rows.push("No matches · / clear filter or + add a model".into())
+        rows.push(
+            if b.selected_only {
+                "No selections · Tab for all models"
+            } else {
+                "No matches · / clear filter or + add a model"
+            }
+            .into(),
+        )
     }
     b.row = b.row.min(rows.len() - 1);
-    let selectable = matches!(b.page, Page::Pool | Page::Choices);
+    let selectable = b.page == Page::Pool;
     let start = if selectable {
         (b.row + 1).saturating_sub(body.height as usize)
     } else {
@@ -667,29 +743,79 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             Color::Yellow,
         )
     } else {
-        ui::text(
-            f,
-            note,
-            if b.note.is_empty() && b.page == Page::Choices {
-                &b.proposals[b.row].why
-            } else if b.note.is_empty() {
-                &app.catalog_note
+        let hint = if !b.note.is_empty() {
+            b.note.clone()
+        } else if b.page == Page::Pool {
+            if !b.selected_only && !app.catalog_note.is_empty() && !app.catalog_loaded {
+                app.catalog_note.clone()
+            } else if b.cfg.models.len() < 2 {
+                "Select at least two models. Press + to search OpenRouter.".into()
+            } else if !b.cfg.allow_subset && b.cfg.sizes.iter().all(|n| *n < b.cfg.models.len()) {
+                "Too many models · N more seats or I allow a subset".into()
             } else {
-                &b.note
-            },
-            Color::Yellow,
-        )
+                format!(
+                    "R builds teams for review · Anchor {} · Warnings #{}  ${}",
+                    b.cfg.anchor.as_deref().unwrap_or("none"),
+                    b.cfg.requests.map_or("—".into(), |v| v.to_string()),
+                    b.cfg.dollars.map_or("—".into(), |v| v.to_string())
+                )
+            }
+        } else if b.page == Page::Preview {
+            if b.last.is_empty() {
+                "↑↓ scroll · Starts one game · Hosted calls may incur charges".into()
+            } else {
+                b.last.clone()
+            }
+        } else {
+            b.last.clone()
+        };
+        ui::text(f, note, hint, Color::Yellow);
     }
-    ui::text(
-        f,
-        foot,
+    let mut controls = vec![];
+    if b.edit.is_some() {
+        controls.push(("Enter Apply", KeyCode::Enter));
+    } else if b.worker.is_none() {
         match b.page {
-            Page::Pool => "R Recommend · L Rankings · N Sizes · # $ Budget · M Rematch · Esc Setup",
-            Page::Preview => "Enter Launch · ↑↓ Scroll · Esc Back",
-            _ => "R Recommend · L Rankings · M Rematch · Esc Models",
-        },
-        Color::Cyan,
-    );
+            Page::Pool => {
+                controls.push(("R Review game", KeyCode::Char('R')));
+                controls.push(("+ OpenRouter", KeyCode::Char('+')));
+                controls.push((
+                    if b.selected_only {
+                        "Tab All models"
+                    } else {
+                        "Tab Selected"
+                    },
+                    KeyCode::Tab,
+                ));
+                controls.push((
+                    if b.cfg.allow_subset {
+                        "I Require all"
+                    } else {
+                        "I Allow subset"
+                    },
+                    KeyCode::Char('I'),
+                ));
+            }
+            Page::Preview => {
+                controls.push(("Enter Start game", KeyCode::Enter));
+                if b.proposals.len() > 1 {
+                    controls.push(("← Prev", KeyCode::Left));
+                    controls.push(("→ Next", KeyCode::Right));
+                }
+            }
+            Page::Rankings => controls.push(("R Review game", KeyCode::Char('R'))),
+        }
+        if b.page != Page::Rankings {
+            controls.push(("L Rankings", KeyCode::Char('L')));
+        }
+        if b.previous.is_some() {
+            controls.push(("M Rematch", KeyCode::Char('M')));
+        }
+    }
+    controls.push(("Esc Back", KeyCode::Esc));
+    for (i, (label, key)) in controls.into_iter().enumerate() {
+        ui::button(f, app, &mut foot, label, ui::Action::Key(key), i == 0);
+    }
 }
 
 #[cfg(test)]
@@ -733,9 +859,11 @@ mod tests {
         a.bench.worker = Some(rx);
         tx.send(Ok((choices, evaluation.report()))).unwrap();
         a.poll_bench();
-        assert!(a.bench.page == Page::Choices);
-        a.on_key(KeyCode::Enter);
         assert!(a.bench.page == Page::Preview);
+        a.on_key(KeyCode::Right);
+        assert_eq!(a.bench.choice, 1);
+        a.on_key(KeyCode::Left);
+        assert_eq!(a.bench.choice, 0);
         for (w, h) in [(38, 13), (120, 30)] {
             let mut t = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
             t.draw(|f| draw(f, &mut a)).unwrap();
@@ -746,12 +874,28 @@ mod tests {
                 .iter()
                 .map(|x| x.symbol())
                 .collect();
-            assert!(s.contains("Enter Launch"));
+            assert!(s.contains("Enter Start game"));
             assert!(s.contains("Some costs unknown"));
+            assert!(s.contains("Recommended 1/"));
+            assert!(a
+                .buttons
+                .iter()
+                .any(|(_, action)| *action == ui::Action::Key(KeyCode::Enter)));
+            if w >= 100 {
+                assert!(
+                    s.contains("2/2 selected models playing")
+                        && s.contains("Good  ")
+                        && s.contains("Evil   ")
+                );
+            }
         }
         assert!(a.agents.is_none() && a.socket.is_none() && a.controlled.is_none());
         a.on_key(KeyCode::Esc);
-        assert!(a.bench.page == Page::Choices);
+        assert!(a.bench.page == Page::Pool);
+        a.on_key(KeyCode::Tab);
+        assert_eq!(a.bench_models(), ["a", "b"]);
+        a.on_key(KeyCode::Char('I'));
+        assert!(a.bench.cfg.allow_subset);
         let (_, rx) = mpsc::channel();
         a.bench.worker = Some(rx);
         a.on_key(KeyCode::Esc);

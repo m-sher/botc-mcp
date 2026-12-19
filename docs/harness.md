@@ -205,16 +205,19 @@ Gaussian approximation give ratings centered on 1500 and approximate
 95% intervals. Unrated models start at the prior. The search samples
 legal tables and estimates how much learning the winner would reduce
 average uncertainty over pairs in your selection. Higher bits are better.
-The search can use a model on either or both sides, repeat it, or leave
-it out. It does not guarantee a global optimum.
+The TUI gives every selected model at least one seat by default. A model
+may play on either or both sides and hold multiple seats. Press `I` to
+allow a subset when a smaller matchup could teach you more. The preview
+lists anyone sitting out. An anchor is always optional. The search
+does not guarantee a global optimum.
 
 1. Press `B` in setup to open Benchmark.
-2. Press `/` to filter models, move with the arrow keys and press Space to toggle each model.
+2. Press `+` to search OpenRouter or `/` to filter the full list. Space toggles a model. Tab switches between the selected list and all models.
 3. To include an anchor, highlight it and press `A`.
 4. Press `N` to enter one or more sizes from 5 to 15, such as `5,7,9`. The default is seven.
    Set optional request and dollar warnings with `#` and `$`. Submit a blank value to clear one.
-5. Press `R` to recommend a game, then Enter to preview the assignments.
-6. Check the models and estimated usage before pressing Enter again to launch.
+5. Press `R` or click **Review game** to see the recommended teams, roles and expected usage. Use ← and → to compare alternatives.
+6. Press Enter or click **Start game** to launch one game. Esc returns to model selection.
 
 Press `+` to search the OpenRouter catalog by partial name. Use ↑ and ↓
 then Enter, or click a match to add it. Tab accepts an exact ID. Press
@@ -251,6 +254,7 @@ models='ollama:qwen3.5:9b,openrouter:openai/gpt-4o-mini'
 ./target/debug/botc-benchmark recommend --models "$models" --sizes 7 --seed 42
 ```
 
+The CLI allows subsets by default. Use `--include-all` to require every selected model.
 For recommendations, use `--anchor` with a separate model key and
 `--sizes` with a comma-separated list such as `5,7,9`. Use `--requests`
 and `--dollars` to plan around estimated usage.
