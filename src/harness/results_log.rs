@@ -1,7 +1,6 @@
 //! Append-only JSONL log of ranking-relevant game outcomes.
 //!
-//! Separate from the verbose TUI debug log: this is a durable, machine-readable
-//! corpus for a future model ranking system. One JSON object per line.
+//! One JSON object per line for local benchmarking and assignment history.
 //!
 //! Default path: `botc-results.jsonl` at the repo root (override with `BOTC_RESULTS_LOG`).
 //! Opens in **append** mode so multiple TUI runs accumulate.
@@ -17,7 +16,8 @@
 //! | `nomination` | A nomination opens | Social targeting metrics later |
 //! | `game_end` | Engine reaches Ended | Team win + per-seat outcome |
 //! | `game_abort` | TUI quit mid-game | Incomplete run filtering |
-//! | `tick_usage` | Headless grok tick reports `usage` | Token spend / context growth |
+//! | `benchmark_fallback` | Engine forces an action | Exclude game from ratings |
+//! | `tick_usage` | Agent reports usage | Token spend and resolved model when available |
 //!
 //! Public speech goes to a separate local strategy log.
 
@@ -69,13 +69,13 @@ pub fn init() -> PathBuf {
     path
 }
 
-/// Stamp every subsequent `tick_usage` / game event with this TUI run id.
+/// Agent readers capture this identifier when their sessions start.
 pub fn set_run_id(run_id: &str) {
     let slot = RUN_ID.get_or_init(|| Mutex::new(String::new()));
     *slot.lock().unwrap() = run_id.to_string();
 }
 
-fn current_run_id() -> String {
+pub(super) fn current_run_id() -> String {
     RUN_ID
         .get()
         .and_then(|m| {
@@ -113,6 +113,8 @@ fn context_json(c: &ContextWindow) -> Value {
 /// One headless tick's spend (from streaming-json `end.usage`).
 #[allow(clippy::too_many_arguments)]
 pub fn log_tick_usage(
+    run_id: &str,
+    resolved: Option<&str>,
     game_id: u64,
     agent: &str,
     model: &str,
@@ -124,7 +126,8 @@ pub fn log_tick_usage(
 ) {
     emit(json!({
         "event": "tick_usage",
-        "run_id": current_run_id(),
+        "run_id": run_id,
+        "resolved_model":resolved,
         "game_id": game_id,
         "agent": agent,
         "model": model,

@@ -249,7 +249,7 @@ impl Fit {
                     );
                 }
             }
-            ratings.push(json!({"model":m,"games":games.len(),"unrated":games.is_empty(),"overall":stats(r.clone()),"good":side(1.),"evil":side(-1.),"roles":roles,"expected_rank":ranks.iter().sum::<usize>() as f64/n,"first":ranks.iter().filter(|&&r|r==1).count() as f64/n,"excluded":h.failures.get(m).copied().unwrap_or(0)}));
+            ratings.push(json!({"model":m,"games":games.len(),"unrated":games.is_empty(),"overall":stats(r.clone()),"good":side(1.),"evil":side(-1.),"roles":roles,"expected_rank":ranks.iter().sum::<usize>() as f64/n,"first":ranks.iter().filter(|&&r|r==1).count() as f64/n,"resolved":h.resolved.get(m),"excluded":h.failures.get(m).copied().unwrap_or(0)}));
         }
         ratings.sort_by(|a, b| {
             a["expected_rank"]

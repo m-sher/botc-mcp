@@ -150,7 +150,8 @@ fn roster(f: &mut Frame, area: Rect, app: &mut App, b: &BoardSnapshot) {
     f.render_widget(block, area);
     app.hit_agents = area;
     app.board_agent_rows.clear();
-    let seats = b.seats.len() + 1;
+    let host_rows = usize::from(app.controlled.is_none());
+    let seats = b.seats.len() + host_rows;
     let step = if inside.height as usize >= seats * 2 {
         2
     } else {
@@ -166,7 +167,7 @@ fn roster(f: &mut Frame, area: Rect, app: &mut App, b: &BoardSnapshot) {
         app.board_scroll = Some(start);
     }
     for (k, i) in (start..seats).take(visible).enumerate() {
-        let seat = i.checked_sub(1).and_then(|s| b.seats.get(s));
+        let seat = i.checked_sub(host_rows).and_then(|s| b.seats.get(s));
         let (name, role, style, actor) = if let Some(s) = seat {
             let role = if s.is_drunk_outsider {
                 format!("Drunk / {}", s.believed.as_deref().unwrap_or("?"))
@@ -337,11 +338,7 @@ pub(super) fn agent_header(f: &mut Frame, area: Rect, app: &mut App) -> Rect {
         .saturating_sub(visible / 2)
         .min(seats.saturating_sub(visible));
     for idx in (start..seats).take(visible) {
-        let label = if idx == 0 {
-            "Host".into()
-        } else {
-            format!("P{}", idx - 1)
-        };
+        let label = agent_label(&app.agents.as_ref().unwrap().agents[idx].config.role);
         ui::button(
             f,
             app,

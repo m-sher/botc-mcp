@@ -108,6 +108,14 @@ impl Proposal {
         if self
             .table
             .iter()
+            .any(|s| h.resolved.get(&s.model).is_some_and(|v| v.len() > 1))
+        {
+            self.warnings
+                .push("Multiple provider versions observed for a selected model".into());
+        }
+        if self
+            .table
+            .iter()
             .any(|s| s.model.contains("latest") || s.model.contains("/auto"))
         {
             self.warnings
@@ -166,175 +174,283 @@ fn combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
     go(&mut v, &mut vec![], n, k);
     v
 }
-pub fn recommend(
-    c: &Config,
-    h: &History,
-    fixed: Option<&Table>,
-    reverse: Option<(&Proposal, String)>,
-    cancel: impl Fn() -> bool,
-) -> Result<Vec<Proposal>, String> {
-    c.check()?;
-    let fit = Fit::new(c, h)?;
-    let k = c.models.len() + usize::from(c.anchor.is_some());
-    let mut rng = ChaCha8Rng::seed_from_u64(c.seed);
-    let draws = fit.draws(c.seed, 4096);
-    let mut seen = HashSet::new();
-    let mut scores = Vec::new();
-    let mut screen = |t: Table, scores: &mut Vec<(f64, Table)>| -> Result<(), String> {
+impl Evaluation<'_> {
+    pub fn recommend(
+        &self,
+        fixed: Option<&Table>,
+        reverse: Option<(&Proposal, String)>,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Vec<Proposal>, String> {
+        let Self { fit, draws, h, c } = self;
+        c.check()?;
         if cancel() {
             return Err("Cancelled".into());
         }
-        if t.iter().all(|s| s.model == t[0].model) || !seen.insert(t.clone()) {
-            return Ok(());
+        if let Some((p, _)) = &reverse {
+            if !(5..=15).contains(&p.table.len())
+                || p.table.iter().all(good)
+                || p.table.iter().all(|s| !good(s))
+                || p.table
+                    .iter()
+                    .any(|s| !c.models.contains(&s.model) && c.anchor.as_ref() != Some(&s.model))
+            {
+                return Err("Restore the previous matchup to reverse teams".into());
+            }
         }
-        let x = fit.design(&t);
-        let (gain, _) = draws.score(&x, 128);
-        scores.push((gain, t));
-        Ok(())
-    };
-    if let Some((p, _)) = &reverse {
-        screen(p.reverse(), &mut scores)?;
-    } else {
-        for &n in &c.sizes {
-            let mut local = vec![];
-            let first = fixed.cloned().unwrap_or_else(|| bag(n, &mut rng, 0));
-            let g = first.iter().filter(|s| good(s)).count();
-            let gs = combinations(g, k);
-            let es = combinations(n - g, k);
-            let mut sets = Vec::new();
-            if gs.len() * es.len() <= 2048 {
-                for a in &gs {
-                    for b in &es {
-                        sets.push((a.clone(), b.clone()));
-                    }
-                }
-            } else {
-                for i in 0..k {
-                    for j in 0..k {
-                        if i != j {
-                            sets.push((vec![i; g], vec![j; n - g]));
+        if let Some(table) = fixed {
+            if c.sizes.as_slice() != [table.len()] {
+                return Err("Fixed table size mismatch".into());
+            }
+        }
+        let k = c.models.len() + usize::from(c.anchor.is_some());
+        let mut rng = ChaCha8Rng::seed_from_u64(c.seed);
+
+        let mut seen = HashSet::new();
+        let mut scores = Vec::new();
+        let mut screen = |t: Table, scores: &mut Vec<(f64, Table)>| -> Result<(), String> {
+            if cancel() {
+                return Err("Cancelled".into());
+            }
+            if t.iter().all(|s| s.model == t[0].model) || !seen.insert(t.clone()) {
+                return Ok(());
+            }
+            let x = fit.design(&t);
+            let (gain, _) = draws.score(&x, 128);
+            scores.push((gain, t));
+            Ok(())
+        };
+        if let Some((p, _)) = &reverse {
+            screen(p.reverse(), &mut scores)?;
+        } else {
+            for &n in &c.sizes {
+                let mut local = vec![];
+                let first = fixed.cloned().unwrap_or_else(|| bag(n, &mut rng, 0));
+                let g = first.iter().filter(|s| good(s)).count();
+                let gs = combinations(g, k);
+                let es = combinations(n - g, k);
+                let mut sets = Vec::new();
+                if gs.len() * es.len() <= 2048 {
+                    for a in &gs {
+                        for b in &es {
+                            sets.push((a.clone(), b.clone()));
                         }
                     }
-                }
-                for _ in 0..512 {
-                    sets.push((
-                        (0..g).map(|_| rng.gen_range(0..k)).collect(),
-                        (g..n).map(|_| rng.gen_range(0..k)).collect(),
-                    ));
-                }
-            }
-            let bags = if fixed.is_some() {
-                1
-            } else {
-                (1024 / sets.len()).clamp(1, 16)
-            };
-            for r in 0..bags {
-                let t = if r == 0 {
-                    first.clone()
                 } else {
-                    bag(n, &mut rng, r)
-                };
-                for (a, b) in &mut sets {
-                    a.shuffle(&mut rng);
-                    b.shuffle(&mut rng);
-                    let mut left = a.iter();
-                    let mut right = b.iter();
-                    let mut table = t.clone();
-                    for s in &mut table {
-                        let i = if good(s) { left.next() } else { right.next() }.unwrap();
-                        s.model = fit.models[*i].clone();
-                    }
-                    screen(table, &mut local)?;
-                }
-            }
-            for _ in 0..2 {
-                local.sort_by(|a, b| b.0.total_cmp(&a.0));
-                for (_, t) in local.iter().take(6).cloned().collect::<Vec<_>>() {
-                    for i in 0..n {
-                        let mut changed = t.clone();
-                        changed[i].model = fit.models[rng.gen_range(0..k)].clone();
-                        screen(changed, &mut local)?;
-                        let mut swapped = t.clone();
-                        let j = rng.gen_range(0..n);
-                        swapped[i].model = t[j].model.clone();
-                        swapped[j].model = t[i].model.clone();
-                        screen(swapped, &mut local)?;
-                    }
-                    if fixed.is_none() {
-                        let mut new = bag(n, &mut rng, 1);
-                        for side in [true, false] {
-                            for (s, o) in new
-                                .iter_mut()
-                                .filter(|s| good(s) == side)
-                                .zip(t.iter().filter(|s| good(s) == side))
-                            {
-                                s.model = o.model.clone();
+                    for i in 0..k {
+                        for j in 0..k {
+                            if i != j {
+                                sets.push((vec![i; g], vec![j; n - g]));
                             }
                         }
-                        screen(new, &mut local)?;
+                    }
+                    for _ in 0..512 {
+                        sets.push((
+                            (0..g).map(|_| rng.gen_range(0..k)).collect(),
+                            (g..n).map(|_| rng.gen_range(0..k)).collect(),
+                        ));
                     }
                 }
+                let bags = if fixed.is_some() {
+                    1
+                } else {
+                    (1024 / sets.len()).clamp(1, 16)
+                };
+                for r in 0..bags {
+                    let t = if r == 0 {
+                        first.clone()
+                    } else {
+                        bag(n, &mut rng, r)
+                    };
+                    for (a, b) in &mut sets {
+                        a.shuffle(&mut rng);
+                        b.shuffle(&mut rng);
+                        let mut left = a.iter();
+                        let mut right = b.iter();
+                        let mut table = t.clone();
+                        for s in &mut table {
+                            let i = if good(s) { left.next() } else { right.next() }.unwrap();
+                            s.model = fit.models[*i].clone();
+                        }
+                        screen(table, &mut local)?;
+                    }
+                }
+                for _ in 0..2 {
+                    local.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    for (_, t) in local.iter().take(6).cloned().collect::<Vec<_>>() {
+                        for i in 0..n {
+                            let mut changed = t.clone();
+                            changed[i].model = fit.models[rng.gen_range(0..k)].clone();
+                            screen(changed, &mut local)?;
+                            let mut swapped = t.clone();
+                            let j = rng.gen_range(0..n);
+                            swapped[i].model = t[j].model.clone();
+                            swapped[j].model = t[i].model.clone();
+                            screen(swapped, &mut local)?;
+                        }
+                        if fixed.is_none() {
+                            let mut new = bag(n, &mut rng, 1);
+                            for side in [true, false] {
+                                for (s, o) in new
+                                    .iter_mut()
+                                    .filter(|s| good(s) == side)
+                                    .zip(t.iter().filter(|s| good(s) == side))
+                                {
+                                    s.model = o.model.clone();
+                                }
+                            }
+                            screen(new, &mut local)?;
+                        }
+                    }
+                }
+                local.sort_by(|a, b| b.0.total_cmp(&a.0));
+                scores.extend(local.into_iter().take(32));
             }
-            local.sort_by(|a, b| b.0.total_cmp(&a.0));
-            scores.extend(local.into_iter().take(32));
         }
-    }
-    let mut proposals = vec![];
-    for (_, t) in scores {
-        if cancel() {
-            return Err("Cancelled".into());
-        }
-        let (bits, p) = draws.score(&fit.design(&t), 4096);
-        let (herring, bluffs) = if let Some((old, _)) = &reverse {
-            (old.herring, old.bluffs.clone())
-        } else {
-            let (rh, b) = crate::game::setup::setup_markers(
-                &crate::rng::SeededRng::from_seed(rng.gen()),
-                t.len() as u8,
-                &assignments(&t),
-                &t.iter().map(|s| s.role).collect::<Vec<_>>(),
-            );
-            (rh.map(|s| s.0), b)
-        };
-        let mut exposure = vec![];
-        for m in t
-            .iter()
-            .map(|s| &s.model)
-            .collect::<std::collections::BTreeSet<_>>()
-        {
-            let count = h
-                .games
+        let mut proposals = vec![];
+        for (_, t) in scores {
+            if cancel() {
+                return Err("Cancelled".into());
+            }
+            let (bits, p) = draws.score(&fit.design(&t), DRAWS);
+            let (herring, bluffs) = if let Some((old, _)) = &reverse {
+                (old.herring, old.bluffs.clone())
+            } else {
+                let (rh, b) = crate::game::setup::setup_markers(
+                    &crate::rng::SeededRng::from_seed(rng.gen()),
+                    t.len() as u8,
+                    &assignments(&t),
+                    &t.iter().map(|s| s.role).collect::<Vec<_>>(),
+                );
+                (rh.map(|s| s.0), b)
+            };
+            let mut exposure = vec![];
+            for m in t
                 .iter()
-                .filter(|g| g.table.iter().any(|s| &s.model == m))
-                .count();
-            let ng = t.iter().filter(|s| good(s) && &s.model == m).count();
-            let ne = t.iter().filter(|s| !good(s) && &s.model == m).count();
-            exposure.push(format!("{m} {ng}G/{ne}E ({count} games)"));
+                .map(|s| &s.model)
+                .collect::<std::collections::BTreeSet<_>>()
+            {
+                let count = h
+                    .games
+                    .iter()
+                    .filter(|g| g.table.iter().any(|s| &s.model == m))
+                    .count();
+                let ng = t.iter().filter(|s| good(s) && &s.model == m).count();
+                let ne = t.iter().filter(|s| !good(s) && &s.model == m).count();
+                exposure.push(format!("{m} {ng}G/{ne}E ({count} games)"));
+            }
+            let mut proposal = Proposal {
+                table: t,
+                bits,
+                good: p,
+                tried: seen.len(),
+                seed: c.seed,
+                requests: [0; 2],
+                dollars: None,
+                warnings: vec![],
+                why: exposure.join(", "),
+                bluffs,
+                herring,
+                reverse_of: reverse.as_ref().map(|x| x.1.clone()),
+            };
+            proposal.estimate(h, c);
+            proposals.push(proposal);
         }
-        let mut proposal = Proposal {
-            table: t,
-            bits,
-            good: p,
-            tried: seen.len(),
-            seed: c.seed,
-            requests: [0; 2],
-            dollars: None,
-            warnings: vec![],
-            why: exposure.join(" · "),
-            bluffs,
-            herring,
-            reverse_of: reverse.as_ref().map(|x| x.1.clone()),
-        };
-        proposal.estimate(h, c);
-        proposals.push(proposal);
+        proposals.sort_by(|a, b| b.bits.total_cmp(&a.bits));
+        if proposals.is_empty() {
+            return Err("No distinct matchup available".into());
+        }
+        let mut matchups = HashSet::new();
+        let mut alternatives = Vec::new();
+        let mut repeats = Vec::new();
+        for proposal in proposals {
+            let mut matchup = proposal
+                .table
+                .iter()
+                .map(|s| (good(s), s.model.clone()))
+                .collect::<Vec<_>>();
+            matchup.sort();
+            if matchups.insert(matchup) {
+                alternatives.push(proposal)
+            } else {
+                repeats.push(proposal)
+            }
+        }
+        alternatives.extend(repeats);
+        alternatives.truncate(6);
+        let mut proposals = alternatives;
+        proposals.sort_by(|a, b| b.bits.total_cmp(&a.bits));
+        Ok(proposals)
     }
-    proposals.sort_by_key(|p| {
-        (
-            std::cmp::Reverse((p.bits * 1000.).round() as u64),
-            p.requests[1],
-            p.table.len(),
-        )
-    });
-    proposals.truncate(6);
-    Ok(proposals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rematch_preserves_markers_and_reverses_model_shares() {
+        let h = History::default();
+        let c = Config {
+            models: vec!["a".into(), "b".into()],
+            anchor: Some("reference".into()),
+            ..Default::default()
+        };
+        let eval = h.evaluate(&c).unwrap();
+        let report = eval.report();
+        assert_eq!(report["pairs"].as_array().unwrap().len(), 1);
+        assert_eq!(report["ratings"].as_array().unwrap().len(), 2);
+        let mut p = eval.recommend(None, None, || false).unwrap().remove(0);
+        for s in &mut p.table {
+            s.model = if good(s) { "a" } else { "b" }.into();
+        }
+        let q = eval
+            .recommend(None, Some((&p, "prior".into())), || false)
+            .unwrap()
+            .remove(0);
+        assert_eq!(q.reverse_of.as_deref(), Some("prior"));
+        assert_eq!(q.bluffs, p.bluffs);
+        assert_eq!(q.herring, p.herring);
+        for (a, b) in p.table.iter().zip(q.table) {
+            assert_eq!((a.role, a.face), (b.role, b.face));
+            assert_ne!(a.model, b.model)
+        }
+    }
+    #[test]
+    fn every_size_uses_legal_bags_and_budget_only_warns() {
+        let mut rng = ChaCha8Rng::seed_from_u64(35);
+        for n in 5..=15 {
+            let table = bag(n, &mut rng, 0);
+            crate::game::setup::validate_fixed_assignments(n, &assignments(&table)).unwrap();
+        }
+        let mut h = History::default();
+        let mut c = Config {
+            models: vec!["openrouter:a".into(), "openrouter:b".into()],
+            ..Default::default()
+        };
+        for m in &c.models {
+            h.prices.insert(m.clone(), [0., 0.01, 0.02]);
+            for side in [true, false] {
+                h.usage.insert(
+                    buckets(m, "openrouter", 7, side)[0].clone(),
+                    vec![[8., 10., 20.]; 6],
+                );
+            }
+        }
+        let t = bag(7, &mut rng, 0);
+        let best = |c: &Config| {
+            h.evaluate(c)
+                .unwrap()
+                .recommend(Some(&t), None, || false)
+                .unwrap()
+                .remove(0)
+        };
+        let a = best(&c);
+        c.requests = Some(30);
+        c.dollars = Some(1.);
+        let b = best(&c);
+        assert_eq!(a.table, b.table);
+        assert_eq!(b.requests, [56; 2]);
+        assert_eq!(b.dollars, Some([3.5; 2]));
+        assert!(a.warnings.is_empty());
+        assert!(b.warnings.iter().any(|s| s.contains("budget exceeded")));
+    }
 }

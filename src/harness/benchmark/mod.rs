@@ -4,14 +4,21 @@ mod search;
 use super::balance::node_key;
 use crate::game::{RoleAssignment, SeatId};
 use crate::roles::{self, Character, Team};
-pub use fit::{Fit, Priors};
-pub use search::{recommend, Proposal};
+use fit::Fit;
+pub use fit::Priors;
+pub use search::Proposal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
+
+pub fn cache_file(name: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::home_dir()?.join(".cache/botc-mcp");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(name))
+}
 
 pub const VERSION: u32 = 1;
 fn pool() -> Vec<Character> {
@@ -105,6 +112,7 @@ pub struct History {
     pub excluded: Vec<Value>,
     pub failures: BTreeMap<String, usize>,
     pub legacy: usize,
+    pub resolved: BTreeMap<String, std::collections::BTreeSet<String>>,
     usage: HashMap<String, Vec<[f64; 3]>>,
     pub prices: HashMap<String, [f64; 3]>,
 }
@@ -120,7 +128,12 @@ pub fn read_log(path: &Path) -> Result<Vec<Value>, String> {
 }
 impl History {
     pub fn load(path: &Path) -> Result<Self, String> {
-        Self::parse(read_log(path)?)
+        let mut h = Self::parse(read_log(path)?)?;
+        h.prices = cache_file("prices.json")
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        Ok(h)
     }
     pub fn parse(rows: Vec<Value>) -> Result<Self, String> {
         let mut h = Self::default();
@@ -135,6 +148,16 @@ impl History {
             match row["event"].as_str() {
                 Some("game_start") => {
                     starts.insert(id, row);
+                }
+                Some("tick_usage") => {
+                    if let (Some(model), Some(resolved)) =
+                        (row["model"].as_str(), row["resolved_model"].as_str())
+                    {
+                        h.resolved
+                            .entry(node_key(row["backend"].as_str().unwrap_or_default(), model))
+                            .or_default()
+                            .insert(resolved.into());
+                    }
                 }
                 Some("benchmark_fallback") => {
                     bad.insert(id);
@@ -214,10 +237,17 @@ impl History {
                         }
                         continue;
                     }
-                    let table: Table =
-                        serde_json::from_value(b["table"].clone()).map_err(|e| e.to_string())?;
+                    let table: Table = serde_json::from_value(b["proposal"]["table"].clone())
+                        .map_err(|e| e.to_string())?;
                     if !(5..=15).contains(&table.len())
                         || table.len() != seats.len()
+                        || crate::game::setup::validate_fixed_assignments(
+                            table.len(),
+                            &assignments(&table),
+                        )
+                        .is_err()
+                        || table.iter().any(|s| s.model.is_empty())
+                        || table.iter().map(|s| s.role).collect::<HashSet<_>>().len() != table.len()
                         || table.iter().zip(&seats).any(|(a, s)| {
                             s["true_character"] != a.role.display_name()
                                 || a.model
@@ -253,9 +283,30 @@ impl History {
             .into_iter()
             .collect()
     }
-    pub fn report(&self, c: &Config) -> Result<Value, String> {
+    pub fn evaluate<'a>(&'a self, c: &'a Config) -> Result<Evaluation<'a>, String> {
+        if !c.models.is_empty() {
+            c.check()?
+        }
         let fit = Fit::new(c, self)?;
-        Ok(fit.report(self, &fit.draws(c.seed, 4096)))
+        let draws = fit.draws(c.seed, DRAWS);
+        Ok(Evaluation {
+            fit,
+            draws,
+            h: self,
+            c,
+        })
+    }
+}
+const DRAWS: usize = 4096;
+pub struct Evaluation<'a> {
+    h: &'a History,
+    c: &'a Config,
+    fit: Fit,
+    draws: fit::Draws,
+}
+impl Evaluation<'_> {
+    pub fn report(&self) -> Value {
+        self.fit.report(self.h, &self.draws)
     }
 }
 fn buckets(m: &str, b: &str, n: usize, g: bool) -> [String; 4] {
@@ -303,7 +354,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut rows = vec![];
         for id in 1..=4 {
-            rows.push(json!({"run_id":id.to_string(),"event":"game_start","benchmark":{"version":1,"table":t},"host":{"backend":"engine"},"st_choice_mode":"random","seats":seats}));
+            rows.push(json!({"run_id":id.to_string(),"event":"game_start","benchmark":{"version":1,"proposal":{"table":t}},"host":{"backend":"engine"},"st_choice_mode":"random","seats":seats}));
             if id == 2 {
                 rows.push(json!({"run_id":"2","event":"benchmark_fallback"}));
             }
@@ -332,23 +383,36 @@ mod tests {
                 good: i % 2 == 0,
             });
         }
-        let r = h.report(&c).unwrap();
+        let r = h.evaluate(&c).unwrap().report();
         assert_eq!(r["ratings"][0]["model"], "a");
         assert!(r["entropy"].as_f64().unwrap() < 0.1);
         for g in &mut h.games {
             g.good = true;
         }
-        assert!(h.report(&c).unwrap()["entropy"].as_f64().unwrap() > 0.99);
+        assert!(
+            h.evaluate(&c).unwrap().report()["entropy"]
+                .as_f64()
+                .unwrap()
+                > 0.99
+        );
     }
     #[test]
     fn search_beats_cancelling_design_and_replays() {
         let c = config();
         let h = History::default();
-        let r = recommend(&c, &h, Some(&table()), None, || false).unwrap();
+        let r = h
+            .evaluate(&c)
+            .unwrap()
+            .recommend(Some(&table()), None, || false)
+            .unwrap();
         assert!(r[0].bits > 0.2);
         assert_eq!(
             r[0].table,
-            recommend(&c, &h, Some(&table()), None, || false).unwrap()[0].table
+            h.evaluate(&c)
+                .unwrap()
+                .recommend(Some(&table()), None, || false)
+                .unwrap()[0]
+                .table
         );
         let f = Fit::new(&c, &h).unwrap();
         let d = f.draws(42, 4096);
@@ -361,6 +425,10 @@ mod tests {
             best = best.max(d.score(&f.design(&t), 4096).0);
         }
         assert!(best - r[0].bits < 0.002);
-        assert!(recommend(&c, &h, None, None, || true).is_err());
+        assert!(h
+            .evaluate(&c)
+            .unwrap()
+            .recommend(None, None, || true)
+            .is_err());
     }
 }

@@ -13,6 +13,7 @@ pub(super) const FOCUS: Color = Color::Indexed(24);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Key(KeyCode),
+    BenchmarkRow(usize),
     Seat(usize),
     Backend(Backend),
     Count(i32),
@@ -26,6 +27,7 @@ pub(super) enum Action {
 impl App {
     pub(super) fn activate(&mut self, action: Action) {
         match action {
+            Action::BenchmarkRow(i) => self.bench_click(i),
             Action::Key(code) => self.on_key(code),
             Action::Seat(row) => {
                 self.setup_row = row;
@@ -155,6 +157,10 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         );
         return;
     }
+    if app.bench.visible {
+        bench::draw(f, app);
+        return;
+    }
     let compact_split =
         app.view == View::Split && area.width < 61 && area.height == 13 && !app.confirm_quit;
     let [header, body, status, mut footer] = Layout::vertical([
@@ -261,6 +267,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             Action::Key(KeyCode::Enter),
             true,
         );
+        button(f, app, &mut footer, "B Benchmark", key('B'), false);
         button(f, app, &mut footer, "? Help", key('?'), false);
         button(f, app, &mut footer, "q Quit", key('q'), false);
         text(f, footer, " Click a control or use ↑↓ and ←→", MUTED);
@@ -450,7 +457,8 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "a / p            Copy to all seats / players only",
             "t / Shift+T      Cycle reasoning / choose a budget",
             "r                Reroll roles using assignment history",
-            "s                Balance player models from completed games",
+            "s                Suggest players for these roles (unranked)",
+            "B                Benchmark models with an engine host",
             "Enter            Start game with the displayed roles",
             "q or Esc         Quit",
         ]

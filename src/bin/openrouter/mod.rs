@@ -382,7 +382,10 @@ fn game_loop(
                 }
                 result => result?,
             };
-            emit(output, json!({"type":"usage", "usage":response["usage"]}))?;
+            emit(
+                output,
+                json!({"type":"usage", "usage":response["usage"],"resolved_model":response["model"]}),
+            )?;
             let content = response["choices"][0]["message"]["content"]
                 .as_str()
                 .unwrap_or_default();

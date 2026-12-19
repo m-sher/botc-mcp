@@ -72,7 +72,33 @@ fn status_error(code: u16) -> String {
 
 pub fn list_models() -> Result<Vec<String>, String> {
     let body = response(checked(client(15).get(format!("{API}/models")).call())?)?;
-    catalog(&body)
+    let ids = catalog(&body)?;
+    if let Some(path) = super::benchmark::cache_file("prices.json") {
+        let prices: std::collections::HashMap<_, _> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| {
+                let price = |k: &str| {
+                    m["pricing"][k]
+                        .as_str()?
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v >= 0.)
+                };
+                Some((
+                    format!("openrouter:{}", m["id"].as_str()?),
+                    [
+                        price("request").unwrap_or(0.),
+                        price("prompt")?,
+                        price("completion")?,
+                    ],
+                ))
+            })
+            .collect();
+        let _ = std::fs::write(path, json!(prices).to_string());
+    }
+    Ok(ids)
 }
 
 fn catalog(body: &Value) -> Result<Vec<String>, String> {
@@ -243,17 +269,23 @@ fn display(message: &Value, on_delta: &mut OnDelta<'_>) -> Result<(), String> {
 fn read_stream(reader: impl Read, on_delta: &mut OnDelta<'_>) -> Result<Value, String> {
     let mut content = String::new();
     let mut usage = Value::Null;
+    let mut model = Value::Null;
     for line in BufReader::new(reader.take(10 * 1024 * 1024)).lines() {
         let line = line.map_err(|_| "OpenRouter stream interrupted")?;
         let Some(data) = line.strip_prefix("data:").map(str::trim) else {
             continue;
         };
         if data == "[DONE]" {
-            return Ok(json!({"choices":[{"message":{"content":content}}], "usage":usage}));
+            return Ok(
+                json!({"choices":[{"message":{"content":content}}], "usage":usage,"model":model}),
+            );
         }
         let chunk: Value =
             serde_json::from_str(data).map_err(|_| "Invalid OpenRouter stream event")?;
         validate(&chunk)?;
+        if chunk["model"].is_string() {
+            model = chunk["model"].clone();
+        }
         let delta = &chunk["choices"][0]["delta"];
         display(delta, on_delta)?;
         if let Some(text) = delta["content"].as_str() {
@@ -406,7 +438,7 @@ mod tests {
                 .write_all(
                     br#": keepalive
 
-data: {"choices":[{"delta":{"reasoning":"consider"}}]}
+data: {"model":"provider/revision","choices":[{"delta":{"reasoning":"consider"}}]}
 
 data: {"choices":[{"delta":{"content":"hel"}}]}
 
@@ -442,6 +474,7 @@ data: [DONE]
         );
         assert_eq!(result["choices"][0]["message"]["content"], "hello");
         assert_eq!(result["usage"]["total_tokens"], 21);
+        assert_eq!(result["model"], "provider/revision");
     }
 
     #[test]

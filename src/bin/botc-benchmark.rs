@@ -62,13 +62,10 @@ fn main() -> Result<(), String> {
             json!({"benchmarks":h.games.len(),"historical":h.legacy,"excluded":h.excluded})
         }
         Mode::Recommend => {
-            json!({"search":"sampled","config":c,"recommendations":recommend(&c,&h,None,None,||false)?})
+            json!({"search":"sampled","config":c,"recommendations":h.evaluate(&c)?.recommend(None,None,||false)?})
         }
         Mode::Rankings | Mode::Compare => {
-            if !c.models.is_empty() {
-                c.check()?;
-            }
-            let report = h.report(&c)?;
+            let report = h.evaluate(&c)?.report();
             if matches!(args.mode, Mode::Compare) {
                 report["pairs"].clone()
             } else {

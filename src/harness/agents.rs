@@ -1500,6 +1500,7 @@ fn spawn_tick(
     let game_id = agent.config.game_id;
     let model = agent.config.model.clone();
     let agent_role_label = label.clone();
+    let run_id = crate::harness::results_log::current_run_id();
     let mut reasoning_log = cfg
         .reasoning_log
         .clone()
@@ -1539,7 +1540,14 @@ fn spawn_tick(
                         tick.num_turns
                     );
                     // Ranking corpus: one line per spend-bearing tick.
+                    let resolved = if backend == Backend::OpenRouter {
+                        serde_json::from_str::<Value>(&line).ok()
+                    } else {
+                        None
+                    };
                     crate::harness::results_log::log_tick_usage(
+                        &run_id,
+                        resolved.as_ref().and_then(|v| v["resolved_model"].as_str()),
                         game_id,
                         &agent_role_label,
                         &model,
@@ -1661,7 +1669,7 @@ fn spawn_tick(
 }
 
 /// Short label for an agent role (for logs / feed).
-fn agent_label(role: &AgentRole) -> String {
+pub(super) fn agent_label(role: &AgentRole) -> String {
     match role {
         AgentRole::Host => "Host".to_string(),
         AgentRole::Player { seat } => format!("P{}", seat.0),

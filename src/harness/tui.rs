@@ -24,7 +24,7 @@ use ratatui::{Frame, Terminal};
 use crate::game::{Game, GameId, Phase, RoleAssignment, SeatId, StChoiceMode, StartOpts};
 use crate::harness::action_log::{ActionKind, ActionLog, ActorLabel};
 use crate::harness::agents::{
-    agent_mcp_bin_ok, cycle_in_list, find_agent_mcp_bin, find_claude, find_grok,
+    agent_label, agent_mcp_bin_ok, cycle_in_list, find_agent_mcp_bin, find_claude, find_grok,
     resolve_agent_mcp_bin_for_display, valid_claude_id, AgentConfig, AgentPool, AgentRole, Backend,
     HarnessConfig, LineKind, LogLine,
 };
@@ -35,6 +35,7 @@ use crate::mcp_server::{self, SharedStore};
 use crate::roles::{Character, CharacterType};
 use crate::tools;
 
+mod bench;
 mod guesses;
 mod setup;
 mod table;
@@ -143,6 +144,7 @@ enum View {
 }
 
 struct App {
+    bench: bench::Panel,
     controlled: Option<super::benchmark::Proposal>,
     view: View,
     guesses: guesses::Viewport,
@@ -213,7 +215,7 @@ struct App {
     feed_scroll: usize,
     /// Which actions the feed shows (all vs game-only).
     feed_filter: FeedFilter,
-    /// Stable id for this TUI process (stamped on every results-log line).
+    /// A fresh run ID keeps rematches separate in the results log.
     run_id: String,
     /// Public-log cursor already drained into the ranking results log.
     results_public_cursor: u64,
@@ -276,6 +278,7 @@ impl App {
         };
         let player_count = 5;
         let mut app = Self {
+            bench: Default::default(),
             controlled: None,
             focus: Focus::Setup,
             view: View::Overview,
@@ -332,11 +335,8 @@ impl App {
             results_public_cursor: 0,
             results_terminal_logged: false,
         };
-        // Explicit presets keep the requested backend and model on every seat.
         app.reroll_roles();
-        if initial_backend == Backend::Grok {
-            app.shuffle_models();
-        }
+
         if let Ok(value) = std::env::var("OPENROUTER_REASONING") {
             use clap::ValueEnum;
             match crate::harness::openrouter::Reasoning::from_str(value.trim(), true) {
@@ -393,7 +393,7 @@ impl App {
             .map(|id| {
                 self.seat_choices
                     .get(id.0 as usize + 1)
-                    .map(|c| crate::harness::balance::node_key(c.backend.as_str(), &c.model))
+                    .map(SeatChoice::key)
                     .unwrap_or_default()
             })
             .collect();
@@ -440,65 +440,42 @@ impl App {
         out
     }
 
-    /// Let the harness **choose which models play**, given the current roles, so the
-    /// eval corpus balances. It draws from [`Self::eligible_models`] — the *available*
-    /// models that have a valid (completed) game — rather than merely permuting your
-    /// picks, which would defeat the purpose. Having fewer eligible models than seats
-    /// is normal, so a model may take several seats. Counterpart to
-    /// [`Self::reroll_roles`] (`r`), which redraws the roles against whatever models
-    /// are currently seated. The Host has no role and is left untouched.
     fn shuffle_models(&mut self) {
-        if self.setup_roles.len() != self.player_count
-            || self.seat_choices.len() < self.player_count + 1
-        {
-            self.status = "no role preview yet — press r first".into();
+        let path = super::results_log::log_path();
+        let pool = self.eligible_models(&super::balance::read_model_stats(&path));
+        if pool.len() < 2 || self.setup_roles.len() != self.player_count {
+            self.status = "Need two available models with completed games.".into();
             return;
         }
-        let hist = crate::harness::balance::read_history(&crate::harness::results_log::log_path());
-        let pool = self.eligible_models(&hist.models);
-        if pool.is_empty() {
-            self.status = "No history for automatic seating. Choose models with ← → or b.".into();
-            return;
-        }
-        let seat_chars: Vec<Character> =
-            self.setup_roles.iter().map(|a| a.true_character).collect();
-        let keys: Vec<String> = pool
-            .iter()
-            .map(|c| crate::harness::balance::node_key(c.backend.as_str(), &c.model))
-            .collect();
-        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-        let mut rng = rand::thread_rng();
-        let pick = crate::harness::balance::select_balanced_models(
-            &seat_chars,
-            &key_refs,
-            &hist,
-            &mut rng,
-        );
-        for (i, &ci) in pick.iter().enumerate() {
-            self.seat_choices[1 + i] = pool[ci].clone();
-        }
-        let used: std::collections::BTreeSet<&str> =
-            pick.iter().map(|&ci| pool[ci].model.as_str()).collect();
-        // A one-model table has zero team contrast, so it teaches the rater nothing. The
-        // balancer guarantees ≥2 models whenever it can; if only one is eligible it
-        // cannot — say so rather than quietly seating a game the leaderboard will learn
-        // nothing from.
-        self.status = if used.len() < 2 {
-            format!(
-                "ONLY 1 eligible model ({}) — this table produces NO leaderboard data; \
-                 pick a second model by hand",
-                used.into_iter().collect::<Vec<_>>().join(" · ")
-            )
-        } else {
-            format!(
-                "balancer picked {}/{} eligible models: {}",
-                used.len(),
-                pool.len(),
-                used.into_iter().collect::<Vec<_>>().join(" · ")
-            )
+        let cfg = super::benchmark::Config {
+            models: pool.iter().map(SeatChoice::key).collect(),
+            sizes: vec![self.player_count],
+            ..Default::default()
         };
+        let table = self
+            .setup_roles
+            .iter()
+            .map(|s| super::benchmark::Seat {
+                model: String::new(),
+                role: s.true_character,
+                face: s.believed_character,
+            })
+            .collect();
+        match super::benchmark::History::load(&path)
+            .and_then(|h| h.evaluate(&cfg)?.recommend(Some(&table), None, || false))
+        {
+            Ok(proposals) => {
+                if let Some(p) = proposals.first() {
+                    for (slot, s) in self.seat_choices.iter_mut().skip(1).zip(&p.table) {
+                        *slot = pool.iter().find(|m| m.key() == s.model).unwrap().clone();
+                    }
+                    self.status =
+                        "Suggested models for fixed roles · ordinary games are unrated".into();
+                }
+            }
+            Err(e) => self.status = e,
+        }
     }
-
     fn selected_thinking_expanded(&self) -> bool {
         self.thinking_expanded.contains(&self.selected_agent)
     }
@@ -551,6 +528,14 @@ impl App {
                 self.activate(action);
                 return;
             }
+        }
+        if self.bench.visible {
+            match m.kind {
+                MouseEventKind::ScrollUp => self.bench_key(KeyCode::Up),
+                MouseEventKind::ScrollDown => self.bench_key(KeyCode::Down),
+                _ => {}
+            }
+            return;
         }
         if self.model_picker.is_some() {
             match m.kind {
@@ -704,6 +689,9 @@ impl App {
         if self.seat_choices[self.setup_row - 1].backend != Backend::OpenRouter {
             return;
         }
+        self.fetch_catalog();
+    }
+    fn fetch_catalog(&mut self) {
         if self.catalog_loaded || self.catalog_request.is_some() {
             return;
         }
@@ -817,6 +805,23 @@ impl App {
     }
 
     fn on_key(&mut self, code: KeyCode) {
+        if self.bench.visible {
+            self.bench_key(code);
+            return;
+        }
+        if self.model_picker.is_none() && !self.help && !self.reason_menu && !self.confirm_quit {
+            if self.focus == Focus::Setup && code == KeyCode::Char('B') {
+                self.open_bench(false);
+                return;
+            }
+            if self.results_terminal_logged
+                && self.controlled.is_some()
+                && matches!(code, KeyCode::Char('B' | 'M'))
+            {
+                self.open_bench(code == KeyCode::Char('M'));
+                return;
+            }
+        }
         self.buttons.clear();
         if self.reason_menu {
             if let KeyCode::Char(c @ '1'..='8') = code {
@@ -931,8 +936,6 @@ impl App {
                     self.status = "rerolled roles".into();
                 }
             }
-            // Shuffle the picked models across seats, balanced against the CURRENT
-            // roles — the inverse of `r` (which redraws roles against current models).
             KeyCode::Char('s') | KeyCode::Char('S') if self.focus == Focus::Setup => {
                 self.shuffle_models();
             }
@@ -1333,7 +1336,9 @@ impl App {
                             &agent_cfgs,
                             seed,
                             &self.cfg.st_choice_mode,
-                            self.controlled.as_ref().map(|p|serde_json::json!({"version":super::benchmark::VERSION,"table":p.table,"proposal":p,"reasoning":self.cfg.openrouter_reasoning.label()})),
+                            self.controlled.as_ref().map(|p| {
+                                self.bench.record(p, &self.cfg.openrouter_reasoning.label())
+                            }),
                         );
                         // Catch any public events already emitted during start_game.
                         self.results_public_cursor =
@@ -1355,8 +1360,8 @@ impl App {
                         self.started_at = Some(Instant::now());
                         self.focus = Focus::Monitor;
                         self.scroll_from_bottom = 0;
+                        crate::dlog!("LAUNCH kickoff spawned {spawned}/{}", pool.agents.len());
                         self.agents = Some(pool);
-                        crate::dlog!("LAUNCH kickoff spawned {spawned}/{}", self.player_count + 1);
                     }
                     Err(e) => {
                         // Partial pool still owns workdirs — keep it so shutdown/stop_all cleans up.
@@ -1390,10 +1395,7 @@ impl App {
         pool.agents
             .iter()
             .map(|a| {
-                let label = match a.config.role {
-                    AgentRole::Host => "Host".to_string(),
-                    AgentRole::Player { seat } => format!("P{}", seat.0),
-                };
+                let label = agent_label(&a.config.role);
                 (label, a.usage.lock().unwrap().clone())
             })
             .collect()
@@ -2032,6 +2034,7 @@ pub fn run_tui() -> io::Result<()> {
 
     let result = loop {
         app.poll_catalog();
+        app.poll_bench();
         guard.terminal_mut().draw(|f| draw(f, &mut app))?;
         if app.should_quit {
             break Ok(());
@@ -2056,6 +2059,10 @@ pub fn run_tui() -> io::Result<()> {
                 }
                 Event::Mouse(m) => app.on_mouse(m),
                 Event::Paste(text) => {
+                    if app.bench.visible {
+                        app.bench.paste(&text);
+                        continue;
+                    }
                     if let Some(picker) = &mut app.model_picker {
                         picker.query.push_str(text.trim());
                         picker.selected = None;
@@ -2604,10 +2611,7 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &mut App) {
         .agents
         .as_ref()
         .and_then(|p| p.agents.get(app.selected_agent))
-        .map(|a| match a.config.role {
-            AgentRole::Host => "Host".into(),
-            AgentRole::Player { seat } => format!("P{}", seat.0),
-        })
+        .map(|a| agent_label(&a.config.role))
         .unwrap_or_else(|| "stream".into());
 
     // Paragraph scroll offsets count wrapped rows at the current pane width.
