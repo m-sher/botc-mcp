@@ -17,6 +17,7 @@ spec linked below.
 | [`AGENTS.md`](AGENTS.md) | Implementer rules (Drunk face, auth, no whispers) |
 | [`docs/architecture.md`](docs/architecture.md) | Architecture & module map |
 | [`docs/mcp.md`](docs/mcp.md) | MCP JSON-RPC wire protocol & tools |
+| [Benchmark mode](docs/harness.md#benchmark-mode) | Compare models, plan a game and review local rankings |
 | [`docs/superpowers/specs/2026-07-08-botc-mcp-engine-design.md`](docs/superpowers/specs/2026-07-08-botc-mcp-engine-design.md) | Engine design spec |
 | [`docs/superpowers/plans/2026-07-08-botc-mcp-engine.md`](docs/superpowers/plans/2026-07-08-botc-mcp-engine.md) | Implementation plan |
 | [`docs/README.md`](docs/README.md) | Simulation rules index (roles, night order, …) |
@@ -54,6 +55,10 @@ Use `/` on an OpenRouter row to search the live catalog or enter an exact chat m
 Press `?` in the [TUI](docs/harness.md#monitor-screen) for shortcuts and log locations.
 Start on **Table** to follow conversation and voting. Click a seat to inspect the agent,
 or press `w` to follow the current turn. Press `4` for Split and Esc to return to Table.
+
+To [benchmark models](docs/harness.md#benchmark-mode), press `B` in setup,
+select at least two models with Space and press `R` for a recommendation.
+Run `./target/debug/botc-benchmark rankings` to review the results.
 
 ### Pre-commit hook
 

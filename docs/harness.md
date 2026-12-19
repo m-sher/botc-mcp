@@ -6,8 +6,8 @@ It:
 
 1. Creates one shared in-process game (Storyteller authority).
 2. Exposes that game over a **Unix-socket tool RPC**.
-3. Runs a host and one agent per player. Each can use Grok, Claude Code, OpenRouter or Ollama.
-4. Routes every seat's tools through its own token-bound `botc-agent-mcp` process.
+3. Runs one agent per player. Standard games use a host agent. [Benchmark mode](#benchmark-mode) uses the engine as host.
+4. Routes each Grok, Claude Code, OpenRouter or Ollama agent's tools through its own token-bound `botc-agent-mcp` process.
 5. Opens the live Table with a public conversation, vote tracker and operator Grimoire. The Board, Calls, Agent and Split tabs provide more detail.
 
 ```
@@ -28,11 +28,10 @@ It:
 
 ## Build
 
-**Both binaries are required.** The TUI checks for `botc-agent-mcp` before launching the agents.
+Build the TUI, its `botc-agent-mcp` proxy and the benchmark CLI together.
 
 ```bash
 cargo build --bins
-# produces: target/debug/botc-tui  target/debug/botc-agent-mcp  target/debug/botc-mcp
 ```
 
 Only install and authenticate the backends you select. Grok uses the `grok` CLI and Claude Code uses `claude`. An all-OpenRouter table needs neither CLI.
@@ -170,9 +169,10 @@ model or **All seats** to give the whole table the same backend and model.
 | `↑` / `↓`, Tab / Shift+Tab or wheel | Move between seats and the count row |
 | `←` / `→` | Cycle models or change the player count on the count row |
 | `b` / `/` | Cycle backends / search the current backend |
+| `B` | Open [Benchmark mode](#benchmark-mode) |
 | `a` / `p` | Copy to all seats / players only |
 | `t` / Shift+T | Cycle the OpenRouter reasoning preset / open the menu |
-| `r` / `s` | Reroll roles / balance player models using completed games |
+| `r` / `s` | Reroll roles / suggest models for fixed roles in an unranked game |
 | Enter | Launch with the displayed roles and models |
 | `?` | Show shortcuts, backend paths and log locations |
 | `q` / Esc | Quit setup |
@@ -189,6 +189,70 @@ such as `claude-opus-5-5`, then press Tab. The ID stays in the picker for this
 session. Claude Code determines access when the agent runs.
 
 OpenRouter supports its catalog and exact IDs. Each agent keeps its selection across reconnects.
+
+### Benchmark mode
+
+Benchmark games use the engine as Storyteller. Select at least two models
+to rank. An optional anchor is eligible for seats and excluded from the
+selected ranking. Use `--models` to restrict CLI rankings to your targets.
+Only compatible, completed Benchmark games without forced actions count.
+Other games still inform usage estimates.
+
+Each game contributes one outcome. The rating model compares average
+team strengths, accounting for alignment, size, character and model
+performance by side and character. A regularized logistic fit and a
+Gaussian approximation give ratings centered on 1500 and approximate
+95% intervals. Unrated models start at the prior. The search samples
+legal tables and estimates how much learning the winner would reduce
+average uncertainty over pairs in your selection. Higher bits are better.
+The search can use a model on either or both sides, repeat it, or leave
+it out. It does not guarantee a global optimum.
+
+1. Press `B` in setup to open Benchmark.
+2. Press `/` to filter models, move with the arrow keys and press Space to toggle each model.
+3. To include an anchor, highlight it and press `A`.
+4. Press `N` to enter one or more sizes from 5 to 15, such as `5,7,9`. The default is seven.
+   Set optional request and dollar warnings with `#` and `$`. Submit a blank value to clear one.
+5. Press `R` to recommend a game, then Enter to preview the assignments.
+6. Check the models and estimated usage before pressing Enter again to launch.
+
+Press `C` to load the OpenRouter catalog and cache public prices or `+`
+to enter an OpenRouter ID directly. Press `L` for rankings. Esc cancels
+a search or returns to the previous screen. The harness saves the pool,
+sizes and warning thresholds in `~/.cache/botc-mcp/benchmark.json`.
+
+After the game, press `B` for a new recommendation or `M` for a reversed
+rematch. A rematch keeps the characters, seating, Drunk face, bluffs and
+red herring. It swaps model proportions across teams, rounding to whole
+seats. Each game starts fresh sessions. Press `L` to see rating changes.
+Hosted models can incur charges. Request and dollar estimates do not cap
+provider usage.
+
+#### Benchmark CLI
+
+Run `botc-benchmark` from `target/debug/` after [building the binaries](#build).
+Use `--log` to select a [results log](#results-log-ranking-corpus) and
+`--json` for machine-readable output.
+
+```sh
+./target/debug/botc-benchmark validate --log botc-results.jsonl
+./target/debug/botc-benchmark history
+./target/debug/botc-benchmark rankings --json
+```
+
+Use bare IDs for Grok. For other providers pass comma-separated `backend:model` keys to `--models`. Keep the full
+model ID, including any tag after a second colon. For example, to compare
+two models and plan a seven-player game with a fixed seed, run
+
+```sh
+models='ollama:qwen3.5:9b,openrouter:openai/gpt-4o-mini'
+./target/debug/botc-benchmark compare --models "$models"
+./target/debug/botc-benchmark recommend --models "$models" --sizes 7 --seed 42
+```
+
+For recommendations, use `--anchor` with a separate model key and
+`--sizes` with a comma-separated list such as `5,7,9`. Use `--requests`
+and `--dollars` to plan around estimated usage.
 
 ### Monitor screen
 
@@ -244,6 +308,7 @@ with a host fallback for stalled turns. Each agent waits in `await_turn`
 until it receives instructions for its next action.
 
 The host handles Storyteller decisions, phase transitions and stall fallbacks.
+In benchmark games the engine handles these tasks directly.
 A nomination opens a vote and records the nominator's automatic yes.
 The engine closes voting once everyone has acted.
 
@@ -330,8 +395,8 @@ records an attempt regardless of the vote outcome.
 The TUI stores each accepted public player statement in a local file
 beside the results log, appending `.strategies.jsonl` to its path. Flags can
 reveal alignment, so keep the file private. The tracker excludes guesses,
-reasoning, credentials and Storyteller messages. It sends no labels to
-players or the leaderboard.
+reasoning, credentials and Storyteller messages. Players never receive
+strategy labels.
 
 The report reclassifies saved statements using team assignments from
 `game_start` in the matching results log. Use `--results` to supply that
@@ -343,24 +408,26 @@ statements. The report includes the source quote even if it came earlier.
 
 ## Results log (ranking corpus)
 
-Alongside the debug log, the TUI **appends** ranking-relevant outcomes to a JSONL file
-(default `botc-results.jsonl` at the repo root, override with `BOTC_RESULTS_LOG`). One JSON object per
-line, schema field `v` (currently `1`). Survives quit; not under the deleted work root.
+The TUI appends game records to `botc-results.jsonl` at the repository root.
+Set `BOTC_RESULTS_LOG` to change the path. Each line is one JSON object
+with a schema version in `v`. The file persists after the TUI quits.
+See [Benchmark mode](#benchmark-mode) for rankings and comparisons.
 
 | `event` | When | Useful for |
 | --- | --- | --- |
-| `game_start` | After launch | Per-seat `model`, `true_character`, `team`, seed, host model |
+| `game_start` | After launch | Per-seat `model`, `true_character`, `team`, seed, host model when applicable |
 | `death` | Exec / night / day kill | Survival metrics (`cause`: `executed` \| `night` \| `day`, event-time `phase`) |
 | `nomination` | Someone is put on the block | Social targeting later |
 | `game_end` | Engine `Ended` | `winner`, `reason`, per-seat `won`, starting and final roles |
+| `benchmark_fallback` | Forced night default or vote closure | Exclude the game from ratings |
 | `game_abort` | Quit before end | Filter incomplete runs |
 | `tick_usage` | Each headless tick with `end.usage` | Token spend + cumulative + optional context window |
 
 See [Strategy review](#strategy-review) for public speech and the debug log for tool traces.
 
 Seat snapshots include `starting_character` and `starting_character_type` alongside the
-current `true_character` and `character_type`. Assignment history and the leaderboard's role
-distribution count starting roles so a minion who becomes the Imp is counted as a minion.
+current `true_character` and `character_type`. Assignment history counts starting roles,
+so a Minion who becomes the Imp counts as a Minion.
 For older records, the reader matches the starting seat by `run_id` and seat number. It uses the final role when the start record is unavailable.
 
 ## Debug log
@@ -478,9 +545,9 @@ Turn routing still uses [`plan_ticks`](../src/harness/scheduler.rs); the coordin
 - Headless processes still **exit** if the model stops calling tools without `await_turn`; the TUI **respawns** with a reconnect prompt when auto-respawn is on.
 - Grok auto-approval uses a **single** flag (`--yolo`). Do not also pass `--always-approve` (same clap option → CLI error).
 - CLI clients use stream events to determine whether a session can resume.
-- The host resolves Storyteller decisions or accepts engine defaults, regardless of backend.
-- Cost: N+1 concurrent long-lived sessions (each mostly blocked in `await_turn`).
-- Progression is player/engine-driven; the host is only needed for `pending_host` decisions and stall fallbacks. Dead players don't get speaking turns (they still vote with their ghost vote); day length is bounded by `DISCUSSION_ROUNDS`.
+- Each player uses one long-lived session. Standard games also use a host session.
+- Dead players can cast a ghost vote and receive no regular speaking turns.
+- `DISCUSSION_ROUNDS` bounds the number of full discussion rounds.
 
 ## Tests
 
