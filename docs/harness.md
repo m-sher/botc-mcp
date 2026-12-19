@@ -216,8 +216,9 @@ it out. It does not guarantee a global optimum.
 5. Press `R` to recommend a game, then Enter to preview the assignments.
 6. Check the models and estimated usage before pressing Enter again to launch.
 
-Press `C` to load the OpenRouter catalog and cache public prices or `+`
-to enter an OpenRouter ID directly. Press `L` for rankings. Esc cancels
+Press `+` to search the OpenRouter catalog by partial name. Use ↑ and ↓
+then Enter, or click a match to add it. Tab accepts an exact ID. Press
+`C` to load the catalog and prices without opening the picker. Press `L` for rankings. Esc cancels
 a search or returns to the previous screen. The harness saves the pool,
 sizes and warning thresholds in `~/.cache/botc-mcp/benchmark.json`.
 

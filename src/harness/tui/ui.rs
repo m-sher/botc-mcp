@@ -157,7 +157,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         );
         return;
     }
-    if app.bench.visible {
+    if app.bench.visible && app.model_picker.is_none() {
         bench::draw(f, app);
         return;
     }
@@ -171,7 +171,9 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     ])
     .areas(area);
     let setup = app.focus == Focus::Setup;
-    if setup {
+    if app.bench.visible {
+        text(f, header, " Benchmark · Add an OpenRouter model", ACCENT);
+    } else if setup {
         f.render_widget(
             Line::from(vec![
                 Span::styled(
@@ -243,10 +245,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             Action::Key(KeyCode::Enter),
             true,
         );
-        if matches!(
-            app.seat_choices[app.setup_row - 1].backend,
-            Backend::OpenRouter | Backend::Claude
-        ) {
+        if matches!(app.picker_backend(), Backend::OpenRouter | Backend::Claude) {
             button(
                 f,
                 app,
@@ -568,6 +567,45 @@ mod tests {
             row: r.y,
             modifiers: crossterm::event::KeyModifiers::NONE,
         });
+    }
+
+    #[test]
+    fn benchmark_search_uses_the_catalog_without_changing_setup_seats() {
+        let mut app = table();
+        app.setup_row = 0;
+        app.bench.visible = true;
+        let host = app.seat_choices[0].model.clone();
+        app.cfg.openrouter_models.clear();
+        let (tx, rx) = mpsc::channel();
+        app.catalog_request = Some(rx);
+        app.on_key(KeyCode::Char('+'));
+        for c in "GLM".chars() {
+            app.on_key(KeyCode::Char(c));
+        }
+        tx.send(Ok(vec![
+            "vendor/glm".into(),
+            "vendor/glm-air:free".into(),
+            "vendor/other".into(),
+        ]))
+        .unwrap();
+        app.poll_catalog();
+        let view = screen(&mut app, 100, 26).join(
+            "
+",
+        );
+        assert!(view.contains("2 matches") && !view.contains("vendor/other"));
+        app.on_key(KeyCode::Down);
+        app.on_key(KeyCode::Enter);
+        assert!(app.model_picker.is_none() && app.bench.visible);
+        assert!(app.bench.has_router("vendor/glm-air:free"));
+        assert!(!app.bench.has_router("vendor/glm"));
+        app.on_key(KeyCode::Char('+'));
+        press(&mut app, Action::Pick(1));
+        assert!(app.bench.has_router("vendor/glm-air:free"));
+        app.on_key(KeyCode::Char('+'));
+        app.on_key(KeyCode::Esc);
+        assert!(app.bench.visible && app.model_picker.is_none());
+        assert_eq!(app.seat_choices[0].model, host);
     }
 
     #[test]

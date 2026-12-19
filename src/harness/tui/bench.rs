@@ -133,22 +133,24 @@ impl Panel {
             c.models.push(key)
         }
     }
+    pub(super) fn has_router(&self, model: &str) -> bool {
+        self.cfg
+            .models
+            .iter()
+            .any(|key| key.strip_prefix("openrouter:") == Some(model))
+    }
+    pub(super) fn add_router(&mut self, model: &str) {
+        if !self.has_router(model) {
+            self.toggle(format!("openrouter:{model}"), false);
+        }
+        self.filter = model.into();
+        self.row = 0;
+    }
     fn edit_done(&mut self, k: char, s: String) -> Result<(), String> {
         let s = s.trim();
         let err = |_| "Enter a nonnegative integer".to_string();
         match k {
             '/' => {
-                self.filter = s.into();
-                self.row = 0;
-            }
-            '+' => {
-                if s.is_empty() || s.contains(char::is_whitespace) {
-                    return Err("Enter an OpenRouter model ID".into());
-                }
-                let key = format!("openrouter:{s}");
-                if !self.cfg.models.contains(&key) {
-                    self.toggle(key, false)
-                }
                 self.filter = s.into();
                 self.row = 0;
             }
@@ -384,9 +386,8 @@ impl App {
             }
             _ if b.page == Page::Pool => match key {
                 KeyCode::Char('C') => self.fetch_catalog(),
-                KeyCode::Char(k @ ('/' | 'N' | '#' | '$' | '+')) => {
-                    b.edit = Some((k, String::new()))
-                }
+                KeyCode::Char('+') => self.open_model_picker(),
+                KeyCode::Char(k @ ('/' | 'N' | '#' | '$')) => b.edit = Some((k, String::new())),
                 KeyCode::Enter | KeyCode::Char(' ' | 'A') => {
                     if let Some(k) = self.bench_models().get(self.bench.row) {
                         self.bench.toggle(k.clone(), key == KeyCode::Char('A'));
@@ -549,7 +550,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             f,
             sub,
             format!(
-                "Space select · A anchor · / filter [{}] · C catalog · + add OpenRouter",
+                "Space select · A anchor · + search OpenRouter · C catalog · / filter [{}]",
                 b.filter
             ),
             Color::White,
@@ -660,7 +661,6 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
                     'N' => "Sizes (5,7,9)",
                     '#' => "Request warning",
                     '$' => "Dollar warning",
-                    '+' => "OpenRouter ID",
                     _ => "Filter",
                 }
             ),
@@ -698,7 +698,7 @@ mod tests {
     #[test]
     fn selection_budgets_and_custom_ids() {
         let mut p = Panel::default();
-        p.edit_done('+', "owner/model:free".into()).unwrap();
+        p.add_router("owner/model:free");
         p.toggle("claude:c".into(), false);
         p.toggle("ollama:q:4b".into(), true);
         p.edit_done('N', "15,5,7,5".into()).unwrap();

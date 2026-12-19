@@ -328,17 +328,18 @@ pub(super) fn budget(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 pub(super) fn picker(f: &mut Frame, area: Rect, app: &mut App) {
-    let choice = &app.seat_choices[app.setup_row - 1];
-    let router = choice.backend == Backend::OpenRouter;
-    let block = panel(format!(
-        "{}  /  {} models",
-        seat_name(app.setup_row - 1),
-        choice.backend.as_str()
-    ));
+    let backend = app.picker_backend();
+    let router = backend == Backend::OpenRouter;
+    let target = if app.bench.visible {
+        "Benchmark".into()
+    } else {
+        seat_name(app.setup_row - 1)
+    };
+    let block = panel(format!("{target}  /  {} models", backend.as_str()));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let picker = app.model_picker.as_ref().unwrap();
-    let matches = picker.matches(app.cfg.models_for(choice.backend));
+    let matches = picker.matches(app.cfg.models_for(backend));
     let query = if picker.query.is_empty() {
         "Type to search…".to_string()
     } else {
@@ -353,9 +354,9 @@ pub(super) fn picker(f: &mut Frame, area: Rect, app: &mut App) {
     );
     let status = if router {
         app.catalog_note.as_str()
-    } else if choice.backend == Backend::Ollama {
+    } else if backend == Backend::Ollama {
         "Local models · ollama pull qwen3.5:9b · reopen to refresh"
-    } else if choice.backend == Backend::Claude {
+    } else if backend == Backend::Claude {
         if app.cfg.claude_catalog_cached {
             "Claude Code cache · Tab uses a full claude-… ID."
         } else {
@@ -381,9 +382,9 @@ pub(super) fn picker(f: &mut Frame, area: Rect, app: &mut App) {
             row(inner, 3),
             if router {
                 " No match. Tab uses an exact provider/model ID."
-            } else if choice.backend == Backend::Ollama {
+            } else if backend == Backend::Ollama {
                 "Local models · ollama pull qwen3.5:9b · reopen to refresh"
-            } else if choice.backend == Backend::Claude {
+            } else if backend == Backend::Claude {
                 " No match. Tab uses a full Claude ID, e.g. claude-opus-5-5."
             } else {
                 " No match. Clear the search to see all models."
@@ -395,7 +396,12 @@ pub(super) fn picker(f: &mut Frame, area: Rect, app: &mut App) {
         let r = row(inner, j as u16 + 3);
         let active = idx == sel;
         let mark = if active { "›" } else { " " };
-        let tag = if **model == choice.model { " ✓" } else { "" };
+        let selected = if app.bench.visible {
+            app.bench.has_router(model)
+        } else {
+            **model == app.seat_choices[app.setup_row - 1].model
+        };
+        let tag = if selected { " ✓" } else { "" };
         f.render_widget(
             Line::styled(
                 format!(" {mark} {model}{tag}"),

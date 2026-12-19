@@ -529,18 +529,10 @@ impl App {
                 return;
             }
         }
-        if self.bench.visible {
+        if self.model_picker.is_some() || self.bench.visible {
             match m.kind {
-                MouseEventKind::ScrollUp => self.bench_key(KeyCode::Up),
-                MouseEventKind::ScrollDown => self.bench_key(KeyCode::Down),
-                _ => {}
-            }
-            return;
-        }
-        if self.model_picker.is_some() {
-            match m.kind {
-                MouseEventKind::ScrollUp => self.on_model_picker_key(KeyCode::Up),
-                MouseEventKind::ScrollDown => self.on_model_picker_key(KeyCode::Down),
+                MouseEventKind::ScrollUp => self.on_key(KeyCode::Up),
+                MouseEventKind::ScrollDown => self.on_key(KeyCode::Down),
                 _ => {}
             }
             return;
@@ -676,17 +668,25 @@ impl App {
         }
     }
 
+    fn picker_backend(&self) -> Backend {
+        if self.bench.visible {
+            Backend::OpenRouter
+        } else {
+            self.seat_choices[self.setup_row - 1].backend
+        }
+    }
+
     fn open_model_picker(&mut self) {
         self.model_picker = Some(ModelPicker::default());
         self.status.clear();
-        if self.seat_choices[self.setup_row - 1].backend == Backend::Ollama {
+        if self.picker_backend() == Backend::Ollama {
             match super::ollama::list_models() {
                 Ok(list) => self.cfg.ollama_models = list,
                 Err(error) => self.status = error,
             }
             return;
         }
-        if self.seat_choices[self.setup_row - 1].backend != Backend::OpenRouter {
+        if self.picker_backend() != Backend::OpenRouter {
             return;
         }
         self.fetch_catalog();
@@ -733,7 +733,7 @@ impl App {
     }
 
     fn on_model_picker_key(&mut self, code: KeyCode) {
-        let backend = self.seat_choices[self.setup_row - 1].backend;
+        let backend = self.picker_backend();
         let models = self.cfg.models_for(backend);
         let Some(picker) = &mut self.model_picker else {
             return;
@@ -765,8 +765,13 @@ impl App {
                     {
                         self.cfg.openrouter_models.push(model.clone());
                     }
-                    self.seat_choices[self.setup_row - 1].model = model.clone();
-                    self.status = format!("Selected {} · {model}", backend.as_str());
+                    if self.bench.visible {
+                        self.bench.add_router(&model);
+                        self.status.clear();
+                    } else {
+                        self.seat_choices[self.setup_row - 1].model = model.clone();
+                        self.status = format!("Selected {} · {model}", backend.as_str());
+                    }
                     self.model_picker = None;
                 } else {
                     self.status = if backend == Backend::OpenRouter {
@@ -805,11 +810,16 @@ impl App {
     }
 
     fn on_key(&mut self, code: KeyCode) {
+        self.buttons.clear();
+        if self.model_picker.is_some() {
+            self.on_model_picker_key(code);
+            return;
+        }
         if self.bench.visible {
             self.bench_key(code);
             return;
         }
-        if self.model_picker.is_none() && !self.help && !self.reason_menu && !self.confirm_quit {
+        if !self.help && !self.reason_menu && !self.confirm_quit {
             if self.focus == Focus::Setup && code == KeyCode::Char('B') {
                 self.open_bench(false);
                 return;
@@ -822,7 +832,6 @@ impl App {
                 return;
             }
         }
-        self.buttons.clear();
         if self.reason_menu {
             if let KeyCode::Char(c @ '1'..='8') = code {
                 use clap::ValueEnum;
@@ -832,10 +841,6 @@ impl App {
             } else if code == KeyCode::Esc {
                 self.reason_menu = false;
             }
-            return;
-        }
-        if self.model_picker.is_some() {
-            self.on_model_picker_key(code);
             return;
         }
         if self.confirm_quit {
@@ -2059,13 +2064,11 @@ pub fn run_tui() -> io::Result<()> {
                 }
                 Event::Mouse(m) => app.on_mouse(m),
                 Event::Paste(text) => {
-                    if app.bench.visible {
-                        app.bench.paste(&text);
-                        continue;
-                    }
                     if let Some(picker) = &mut app.model_picker {
                         picker.query.push_str(text.trim());
                         picker.selected = None;
+                    } else if app.bench.visible {
+                        app.bench.paste(&text);
                     }
                 }
                 Event::Resize(_, _) | Event::FocusGained | Event::FocusLost => {}
