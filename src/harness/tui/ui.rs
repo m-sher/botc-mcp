@@ -307,6 +307,15 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             button(f, app, &mut footer, "y End game", key('y'), false);
             return;
         }
+        if app.benchmark_finished() {
+            let (next, rematch) = if footer.width >= 46 {
+                ("Shift+B Next game", "Shift+M Rematch")
+            } else {
+                ("B Next game", "M Rematch")
+            };
+            button(f, app, &mut footer, next, key('B'), true);
+            button(f, app, &mut footer, rematch, key('M'), false);
+        }
         button(f, app, &mut footer, "q Quit", key('q'), false);
         button(
             f,
@@ -405,8 +414,10 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
                 }
             }
         }
-        button(f, app, &mut footer, "t Recovery", key('t'), app.auto_tick);
-        button(f, app, &mut footer, "r Retry seat", key('r'), false);
+        if !app.results_terminal_logged {
+            button(f, app, &mut footer, "t Recovery", key('t'), app.auto_tick);
+            button(f, app, &mut footer, "r Retry seat", key('r'), false);
+        }
     }
     if !app.status.is_empty() {
         text(f, status, format!(" {}", app.status), GOLD);
@@ -860,6 +871,55 @@ mod tests {
         assert!(app.game_id.is_none());
         app.on_key(KeyCode::Esc);
         assert!(!app.help && !app.should_quit);
+    }
+
+    #[test]
+    fn benchmark_actions_survive_final_maintenance_and_view_changes() {
+        use crate::harness::benchmark::{Config, History};
+        let mut app = table();
+        let cfg = Config {
+            models: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        app.controlled = History::default()
+            .evaluate(&cfg)
+            .unwrap()
+            .recommend(None, None, || false)
+            .unwrap()
+            .pop();
+        app.focus = Focus::Monitor;
+        let mut game = Game::create((0..7).map(|i| format!("P{i}")).collect(), 42)
+            .unwrap()
+            .game;
+        game.phase = Phase::Ended {
+            winner: crate::game::Winner::Good,
+            reason: crate::game::EndReason::DemonDead,
+        };
+        app.game_id = Some(app.store.lock().unwrap().insert(game).0);
+        assert!(!screen(&mut app, 80, 24).join("").contains("Next game"));
+        app.results_poll();
+        app.maintain_sessions();
+        assert!(app.status.contains("Benchmark finished"));
+        app.status.clear();
+        for (view, width, height) in [
+            (View::Overview, 80, 24),
+            (View::Split, 38, 13),
+            (View::Guesses, 60, 20),
+        ] {
+            app.view = view;
+            let footer = screen(&mut app, width, height).pop().unwrap();
+            assert!(
+                footer.contains("B Next game")
+                    && footer.contains("M Rematch")
+                    && footer.contains("q Quit"),
+                "{footer}"
+            );
+            for c in ['B', 'M'] {
+                assert!(app.buttons.iter().any(|(_, action)| *action == key(c)));
+            }
+        }
+        app.controlled = None;
+        assert!(!screen(&mut app, 80, 24).join("").contains("Next game"));
     }
 
     #[test]

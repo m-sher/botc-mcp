@@ -239,8 +239,8 @@ then Enter, or click a match to add it. Tab accepts an exact ID. Press
 a search or returns to the previous screen. The harness saves the pool,
 sizes and warning thresholds in `~/.cache/botc-mcp/benchmark.json`.
 
-After the game, press `B` for a new recommendation or `M` for a reversed
-rematch. A rematch keeps the characters, seating, Drunk face, bluffs and
+After the game, click **Next game** (Shift+B) for a new recommendation
+or **Rematch** (Shift+M) to reverse teams. A rematch keeps the characters, seating, Drunk face, bluffs and
 red herring. It swaps model proportions across teams, rounding to whole
 seats. Each game starts fresh sessions. Press `L` to see rating changes.
 Hosted models can incur charges. Request and dollar estimates do not cap

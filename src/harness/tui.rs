@@ -810,6 +810,10 @@ impl App {
         }
     }
 
+    fn benchmark_finished(&self) -> bool {
+        self.results_terminal_logged && self.controlled.is_some()
+    }
+
     fn on_key(&mut self, code: KeyCode) {
         self.buttons.clear();
         if self.model_picker.is_some() {
@@ -825,10 +829,7 @@ impl App {
                 self.open_bench(false);
                 return;
             }
-            if self.results_terminal_logged
-                && self.controlled.is_some()
-                && matches!(code, KeyCode::Char('B' | 'M'))
-            {
+            if self.benchmark_finished() && matches!(code, KeyCode::Char('B' | 'M')) {
                 self.open_bench(code == KeyCode::Char('M'));
                 return;
             }
@@ -1444,10 +1445,11 @@ impl App {
         if !self.results_terminal_logged && matches!(g.phase, Phase::Ended { .. }) {
             crate::harness::results_log::log_game_end(&self.run_id, gid, g, &agent_cfgs, &usage);
             self.results_terminal_logged = true;
-            if self.controlled.is_some() {
-                self.status =
-                    "Benchmark finished · B Rankings and next game · M Reverse teams".into();
-            }
+            self.status = if self.benchmark_finished() {
+                "Benchmark finished · Review the next lineup or reverse teams for a rematch.".into()
+            } else {
+                "Game ended · Press q to quit or Tab to review.".into()
+            };
             crate::dlog!("RESULTS game_end logged run_id={}", self.run_id);
         }
     }
@@ -1469,7 +1471,7 @@ impl App {
         let Some(gid) = self.game_id else {
             return;
         };
-        let (ended, plan_dbg, state_dbg) = {
+        let (plan_dbg, state_dbg) = {
             let st = self.store.lock().unwrap();
             let Some(g) = st.get(GameId(gid)) else {
                 return;
@@ -1489,7 +1491,7 @@ impl App {
                 self.wake.rotation(),
                 self.wake.stall(),
             );
-            (matches!(g.phase, Phase::Ended { .. }), plan_dbg, state_dbg)
+            (plan_dbg, state_dbg)
         };
         // Per-seat silence for wake-holders: "P3:87s" = P3 holds a turn but has
         // not made any RPC for 87s (the "green but idle" / stalled-session signal).
@@ -1510,12 +1512,9 @@ impl App {
 
         self.results_poll();
 
-        if ended {
+        if self.results_terminal_logged {
             self.auto_tick = false;
             self.wake.notify_all();
-            self.status =
-                "Game ended — agents may finish await_turn. Press q to quit or Tab to review."
-                    .into();
             crate::dlog!("MAINTAIN -> game ended, auto_tick off");
             return;
         }
