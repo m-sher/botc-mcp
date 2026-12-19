@@ -4,13 +4,14 @@
 //! - The TUI owns a [`crate::mcp_server::SharedStore`] (one game).
 //! - A Unix-socket RPC server exposes the same tools as the MCP stdio server.
 //! - Each seat uses a token-bound `botc-agent-mcp` process. Grok and Claude Code
-//!   use its stdio interface. OpenRouter runs the chat loop inside the proxy.
+//!   use its stdio interface. OpenRouter and Ollama run the chat loop inside the proxy.
 //! - The TUI polls host/public state and tails agent stdout for monitoring.
 
 pub mod action_log;
 pub mod agents;
 pub mod balance;
 pub mod debug_log;
+pub mod ollama;
 pub mod openrouter;
 pub mod prompts;
 pub mod proxy_acl;

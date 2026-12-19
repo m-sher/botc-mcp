@@ -1,4 +1,4 @@
-//! OpenRouter game loop using the same token-scoped socket proxy as MCP clients.
+//! Chat model game loop using the same token-scoped socket proxy as MCP clients.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -33,21 +33,37 @@ pub(super) fn run(
     kickoff: &str,
     output: &mut impl Write,
 ) -> Result<(), String> {
-    let api_key = std::env::var("OPENROUTER_API_KEY")
-        .ok()
-        .filter(|key| !key.trim().is_empty())
-        .ok_or("OPENROUTER_API_KEY is required")?;
+    let api_key = if args.ollama_model.is_some() {
+        botc_mcp::harness::ollama::require_local(model)?;
+        None
+    } else {
+        Some(
+            std::env::var("OPENROUTER_API_KEY")
+                .ok()
+                .filter(|key| !key.trim().is_empty())
+                .ok_or("OPENROUTER_API_KEY is required")?,
+        )
+    };
     let mut call = |name: &str, arguments: Value| {
         proxy_call(client, token, args.game_id, is_host, name, arguments)
     };
     let game_id = args.game_id.ok_or("missing game id")?;
     let mut probe =
         SocketClient::connect(&args.socket).map_err(|_| "Cannot connect turn watcher")?;
-    let mut complete = |wake_id: &str, messages: &[Value], out: &mut dyn Write| {
-        // Keep credentials out of process diagnostics.
+    let mut complete = |wake: &Value, messages: &[Value], out: &mut dyn Write| {
+        let wake_id = wake["wake_id"].as_str().ok_or("missing wake id")?;
+        let Some(api_key) = api_key.as_deref() else {
+            return botc_mcp::harness::ollama::chat(
+                model,
+                wake,
+                messages,
+                &mut |kind, text| emit(out, json!({"type":kind, "text":text})),
+                || probe.wake_current(token, game_id, wake_id),
+            );
+        };
         openrouter::chat(
             model,
-            &api_key,
+            api_key,
             messages,
             args.openrouter_reasoning,
             &mut |kind, text| emit(out, json!({"type":kind, "text":text})),
@@ -55,7 +71,7 @@ pub(super) fn run(
         )
         .map_err(|error| {
             error
-                .replace(&api_key, "[redacted]")
+                .replace(api_key, "[redacted]")
                 .replace(token, "[redacted]")
         })
     };
@@ -256,7 +272,7 @@ fn game_loop(
     is_host: bool,
     kickoff: &str,
     call: &mut impl FnMut(&str, Value) -> Result<Value, String>,
-    complete: &mut impl FnMut(&str, &[Value], &mut dyn Write) -> Result<Value, String>,
+    complete: &mut impl FnMut(&Value, &[Value], &mut dyn Write) -> Result<Value, String>,
     output: &mut impl Write,
 ) -> Result<(), String> {
     let tools = tool_descriptors(is_host);
@@ -359,7 +375,7 @@ fn game_loop(
             } else {
                 output
             };
-            let response = match complete(wake_id, &messages, stream) {
+            let response = match complete(&wake, &messages, stream) {
                 Err(error) if error == STALE_WAKE => {
                     expired = true;
                     break;

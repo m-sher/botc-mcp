@@ -150,7 +150,7 @@ pub fn chat(
 }
 
 // Each completion owns its HTTP agent. Shutdown interrupts even a silent response.
-fn while_current(
+pub(super) fn while_current(
     agent: &Agent,
     mut is_current: impl FnMut() -> Result<bool, String> + Send,
     request: impl FnOnce() -> Result<Value, String>,

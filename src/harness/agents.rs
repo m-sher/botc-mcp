@@ -30,6 +30,7 @@ pub enum Backend {
     Grok,
     Claude,
     OpenRouter,
+    Ollama,
 }
 
 impl Backend {
@@ -39,16 +40,18 @@ impl Backend {
             Backend::Grok => "grok",
             Backend::Claude => "claude",
             Backend::OpenRouter => "openrouter",
+            Backend::Ollama => "ollama",
         }
     }
 
     /// Cycle to another backend by `delta` steps (setup picker; wraps both ways).
     pub fn cycle(self, delta: i32) -> Self {
-        const N: i32 = 3;
+        const N: i32 = 4;
         match (self as i32 + delta).rem_euclid(N) {
             0 => Backend::Grok,
             1 => Backend::Claude,
-            _ => Backend::OpenRouter,
+            2 => Backend::OpenRouter,
+            _ => Backend::Ollama,
         }
     }
 }
@@ -79,6 +82,7 @@ pub struct HarnessConfig {
     pub claude_models: Vec<String>,
     pub claude_catalog_cached: bool,
     pub claude_model: String,
+    pub ollama_models: Vec<String>,
     pub openrouter_models: Vec<String>,
     pub openrouter_model: String,
     pub openrouter_reasoning: super::openrouter::Reasoning,
@@ -114,6 +118,7 @@ impl Default for HarnessConfig {
             claude_models: Vec::new(),
             claude_catalog_cached: false,
             claude_model: claude_models::FALLBACK[0].into(),
+            ollama_models: Vec::new(),
             openrouter_models: Vec::new(),
             openrouter_model: "openrouter/auto".into(),
             openrouter_reasoning: Default::default(),
@@ -162,6 +167,7 @@ impl HarnessConfig {
             Backend::Grok => &self.available_models,
             Backend::Claude => &self.claude_models,
             Backend::OpenRouter => &self.openrouter_models,
+            Backend::Ollama => &self.ollama_models,
         }
     }
 
@@ -171,6 +177,11 @@ impl HarnessConfig {
             Backend::Grok => self.model.clone(),
             Backend::Claude => self.claude_model.clone(),
             Backend::OpenRouter => self.openrouter_model.clone(),
+            Backend::Ollama => self
+                .ollama_models
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "qwen3.5:9b".into()),
         }
     }
 }
@@ -716,7 +727,7 @@ impl AgentPool {
                     fs::create_dir_all(workdir.join(".claude"))?;
                     write_claude_mcp_config(&workdir, cfg, &a.token, a.game_id, a.role)?;
                 }
-                Backend::OpenRouter => {
+                Backend::OpenRouter | Backend::Ollama => {
                     fs::create_dir_all(&workdir)?;
                     write_agent_token(&workdir, &a.token)?;
                 }
@@ -1326,7 +1337,7 @@ fn establishes_session_for(backend: Backend, line: &str) -> bool {
     match backend {
         Backend::Grok => stream_line_establishes_session(line),
         Backend::Claude => stream_line_establishes_session_claude(line),
-        Backend::OpenRouter => parse_openrouter_stream_line_usage(line).is_some(),
+        Backend::OpenRouter | Backend::Ollama => parse_openrouter_stream_line_usage(line).is_some(),
     }
 }
 
@@ -1334,7 +1345,7 @@ fn parse_usage_for(backend: Backend, line: &str) -> Option<TickUsage> {
     match backend {
         Backend::Grok => parse_stream_line_usage(line),
         Backend::Claude => parse_claude_stream_line_usage(line),
-        Backend::OpenRouter => parse_openrouter_stream_line_usage(line),
+        Backend::OpenRouter | Backend::Ollama => parse_openrouter_stream_line_usage(line),
     }
 }
 
@@ -1342,11 +1353,11 @@ fn apply_event_for(backend: Backend, log: &Mutex<Vec<LogLine>>, line: &str) {
     match backend {
         Backend::Grok => apply_stream_event(log, line),
         Backend::Claude => apply_claude_stream_event(log, line),
-        Backend::OpenRouter => apply_openrouter_stream_event(log, line),
+        Backend::OpenRouter | Backend::Ollama => apply_openrouter_stream_event(log, line),
     }
 }
 
-fn configure_openrouter_command(bin: &Path, cfg: &HarnessConfig, agent: &LiveAgent) -> Command {
+fn configure_chat_command(bin: &Path, cfg: &HarnessConfig, agent: &LiveAgent) -> Command {
     let role = match agent.config.role {
         AgentRole::Host => "host",
         AgentRole::Player { .. } => "player",
@@ -1359,12 +1370,18 @@ fn configure_openrouter_command(bin: &Path, cfg: &HarnessConfig, agent: &LiveAge
         .arg("--game-id")
         .arg(agent.config.game_id.to_string())
         .arg("--role")
-        .arg(role)
-        .arg("--openrouter-model")
-        .arg(&agent.config.model)
-        .arg("--openrouter-reasoning")
-        .arg(cfg.openrouter_reasoning.label())
-        .stdin(Stdio::piped())
+        .arg(role);
+    if agent.config.backend == Backend::Ollama {
+        cmd.env_remove("OPENROUTER_API_KEY")
+            .arg("--ollama-model")
+            .arg(&agent.config.model);
+    } else {
+        cmd.arg("--openrouter-model")
+            .arg(&agent.config.model)
+            .arg("--openrouter-reasoning")
+            .arg(cfg.openrouter_reasoning.label());
+    }
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for var in [
@@ -1408,7 +1425,7 @@ fn spawn_tick(
     let bin = match backend {
         Backend::Grok => cfg.grok_bin.clone(),
         Backend::Claude => cfg.claude_bin.clone(),
-        Backend::OpenRouter => resolve_agent_mcp_bin(cfg),
+        Backend::OpenRouter | Backend::Ollama => resolve_agent_mcp_bin(cfg),
     };
     let mut cmd = match backend {
         Backend::Grok => {
@@ -1457,7 +1474,7 @@ fn spawn_tick(
         Backend::Claude => {
             configure_claude_command(cfg, agent, &label, prompt, &session_id, session_started)
         }
-        Backend::OpenRouter => configure_openrouter_command(&bin, cfg, agent),
+        Backend::OpenRouter | Backend::Ollama => configure_chat_command(&bin, cfg, agent),
     };
 
     let mut child = match cmd.spawn() {
@@ -1549,7 +1566,9 @@ fn spawn_tick(
                         }
                     }
                 }
-                if backend == Backend::OpenRouter && line.contains("\"expired\"") {
+                if matches!(backend, Backend::OpenRouter | Backend::Ollama)
+                    && line.contains("\"expired\"")
+                {
                     if let Ok(event) = serde_json::from_str::<Value>(&line) {
                         if event["type"] == "expired" {
                             crate::dlog!("EXPIRED {agent_role_label} wake_id={}", event["wake_id"]);
@@ -1572,8 +1591,11 @@ fn spawn_tick(
         });
     }
 
-    // Drain stdout concurrently while Claude and OpenRouter read the prompt.
-    if matches!(backend, Backend::Claude | Backend::OpenRouter) {
+    // Drain stdout concurrently while the child reads the prompt.
+    if matches!(
+        backend,
+        Backend::Claude | Backend::OpenRouter | Backend::Ollama
+    ) {
         if let Some(mut stdin) = child.stdin.take() {
             use std::io::Write;
             let _ = stdin.write_all(prompt.as_bytes());
@@ -1590,8 +1612,8 @@ fn spawn_tick(
     let session_id_for_ctx = Arc::clone(&session_id_slot);
     thread::spawn(move || {
         let status = child_slot_w.wait_exit();
-        // Record the final completion's usage before allowing an OpenRouter reconnect.
-        if backend == Backend::OpenRouter {
+        // Record the final completion's usage before allowing a chat runner reconnect.
+        if matches!(backend, Backend::OpenRouter | Backend::Ollama) {
             if let Some(reader) = stdout_reader {
                 let _ = reader.join();
             }
@@ -2165,7 +2187,7 @@ mod tests {
     }
 
     #[test]
-    fn openrouter_backend_prepares_token_file_and_runner_command() {
+    fn chat_backends_prepare_token_file_and_runner_commands() {
         let root = std::env::temp_dir().join(format!("botc-openrouter-{}", uuid::Uuid::new_v4()));
         let cfg = HarnessConfig {
             work_root: root.clone(),
@@ -2174,8 +2196,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(Backend::Claude.cycle(1), Backend::OpenRouter);
-        assert_eq!(Backend::OpenRouter.cycle(1), Backend::Grok);
-        assert_eq!(Backend::Grok.cycle(-1), Backend::OpenRouter);
+        assert_eq!(Backend::OpenRouter.cycle(1), Backend::Ollama);
+        assert_eq!(Backend::Grok.cycle(-1), Backend::Ollama);
         assert_eq!(cfg.default_model(Backend::OpenRouter), "openrouter/auto");
         assert_eq!(cfg.models_for(Backend::OpenRouter), cfg.openrouter_models);
 
@@ -2194,7 +2216,7 @@ mod tests {
         let agent = &pool.agents[0];
         let token_file = agent.workdir.join("agent.token");
         assert_eq!(fs::read_to_string(&token_file).unwrap(), "test-token");
-        let cmd = configure_openrouter_command(Path::new("botc-agent-mcp"), &cfg, agent);
+        let cmd = configure_chat_command(Path::new("botc-agent-mcp"), &cfg, agent);
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
         assert_eq!(
             args,
@@ -2221,6 +2243,17 @@ mod tests {
         assert!(removed.contains(&"XAI_API_KEY"));
         assert!(removed.contains(&"ANTHROPIC_API_KEY"));
         assert!(removed.contains(&"OPENAI_API_KEY"));
+        let mut pool = pool;
+        let local = &mut pool.agents[0];
+        local.config.backend = Backend::Ollama;
+        local.config.model = "qwen3.5:9b".into();
+        let cmd = configure_chat_command(Path::new("botc-agent-mcp"), &cfg, local);
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(args.ends_with(&["--ollama-model", "qwen3.5:9b"]));
+        assert!(cmd
+            .get_envs()
+            .any(|(name, value)| name == "OPENROUTER_API_KEY" && value.is_none()));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

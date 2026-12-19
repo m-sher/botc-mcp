@@ -25,13 +25,21 @@ fn role(app: &App, index: usize) -> (String, Style) {
 
 pub(super) fn readiness(f: &mut Frame, area: Rect, app: &App) {
     let mut missing = vec![];
-    for backend in [Backend::Grok, Backend::Claude, Backend::OpenRouter] {
+    for backend in [
+        Backend::Grok,
+        Backend::Claude,
+        Backend::OpenRouter,
+        Backend::Ollama,
+    ] {
         if !app.seat_choices.iter().any(|seat| seat.backend == backend) {
             continue;
         }
         match backend {
             Backend::Grok if !app.cfg.grok_bin.is_file() => missing.push("grok CLI"),
             Backend::Claude if !app.cfg.claude_bin.is_file() => missing.push("claude CLI"),
+            Backend::Ollama if app.cfg.ollama_models.is_empty() => {
+                missing.push("local Ollama models")
+            }
             Backend::OpenRouter if !openrouter_key_present() => missing.push("OPENROUTER_API_KEY"),
             _ => {}
         }
@@ -40,20 +48,23 @@ pub(super) fn readiness(f: &mut Frame, area: Rect, app: &App) {
         missing.push("botc-agent-mcp");
     }
     if missing.is_empty() {
-        text(
-            f,
-            area,
-            if app
-                .seat_choices
-                .iter()
-                .any(|c| c.backend == Backend::OpenRouter)
-            {
+        let hosted = app
+            .seat_choices
+            .iter()
+            .any(|c| c.backend == Backend::OpenRouter);
+        let local_host = app
+            .seat_choices
+            .first()
+            .is_some_and(|c| c.backend == Backend::Ollama);
+        let note = match (hosted, local_host) {
+            (true, true) => " OpenRouter may charge. Local host uses engine night defaults.",
+            (true, false) => {
                 " Review assignments before launching. OpenRouter calls may incur charges."
-            } else {
-                " Review the assignments before starting the game."
-            },
-            MUTED,
-        );
+            }
+            (false, true) => " Local host · engine resolves night decisions using seeded defaults.",
+            (false, false) => " Review the assignments before starting the game.",
+        };
+        text(f, area, note, MUTED);
     } else {
         text(
             f,
@@ -177,7 +188,15 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &mut App) {
     for (b, name) in [
         (Backend::Grok, "Grok"),
         (Backend::Claude, "Claude"),
-        (Backend::OpenRouter, "OpenRouter"),
+        (
+            Backend::OpenRouter,
+            if inside.width < 37 {
+                "OR"
+            } else {
+                "OpenRouter"
+            },
+        ),
+        (Backend::Ollama, "Ollama"),
     ] {
         button(
             f,
@@ -334,6 +353,8 @@ pub(super) fn picker(f: &mut Frame, area: Rect, app: &mut App) {
     );
     let status = if router {
         app.catalog_note.as_str()
+    } else if choice.backend == Backend::Ollama {
+        "Local models · ollama pull qwen3.5:9b · reopen to refresh"
     } else if choice.backend == Backend::Claude {
         if app.cfg.claude_catalog_cached {
             "Claude Code cache · Tab uses a full claude-… ID."
@@ -360,6 +381,8 @@ pub(super) fn picker(f: &mut Frame, area: Rect, app: &mut App) {
             row(inner, 3),
             if router {
                 " No match. Tab uses an exact provider/model ID."
+            } else if choice.backend == Backend::Ollama {
+                "Local models · ollama pull qwen3.5:9b · reopen to refresh"
             } else if choice.backend == Backend::Claude {
                 " No match. Tab uses a full Claude ID, e.g. claude-opus-5-5."
             } else {

@@ -1,4 +1,4 @@
-//! Token-bound tool proxy for stdio clients and OpenRouter sessions.
+//! Token-bound tool proxy for stdio clients and chat model sessions.
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
@@ -30,6 +30,9 @@ struct Args {
     /// Run a player or Storyteller with the specified OpenRouter chat model.
     #[arg(long, requires = "game_id")]
     openrouter_model: Option<String>,
+    /// Use a locally installed model on the loopback Ollama server.
+    #[arg(long, requires = "game_id", conflicts_with = "openrouter_model")]
+    ollama_model: Option<String>,
     #[arg(long, value_enum, default_value = "auto")]
     openrouter_reasoning: botc_mcp::harness::openrouter::Reasoning,
 }
@@ -56,7 +59,11 @@ fn main() {
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
-    if let Some(model) = &args.openrouter_model {
+    if let Some(model) = args
+        .openrouter_model
+        .as_ref()
+        .or(args.ollama_model.as_ref())
+    {
         let mut kickoff = String::new();
         let result = stdin
             .lock()

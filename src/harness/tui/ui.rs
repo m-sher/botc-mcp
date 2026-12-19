@@ -770,6 +770,21 @@ mod tests {
     }
 
     #[test]
+    fn local_table_keeps_ollama_when_adding_players() {
+        let mut app = table();
+        app.cfg.ollama_models = vec!["qwen3.5:9b".into()];
+        app.setup_row = 1;
+        press(&mut app, Action::Backend(Backend::Ollama));
+        app.on_key(KeyCode::Char('a'));
+        app.on_key(KeyCode::Char('+'));
+        assert_eq!(app.seat_choices.len(), 7);
+        assert!(app
+            .seat_choices
+            .iter()
+            .all(|c| c.backend == Backend::Ollama && c.model == "qwen3.5:9b"));
+    }
+
+    #[test]
     fn large_setup_follows_selection_and_keeps_launch_visible() {
         let mut app = table();
         app.player_count = 15;

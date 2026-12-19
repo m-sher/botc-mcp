@@ -247,7 +247,15 @@ impl App {
         if !cfg.openrouter_models.contains(&cfg.openrouter_model) {
             cfg.openrouter_models.push(cfg.openrouter_model.clone());
         }
-        let initial_backend = if preset.is_some() {
+        cfg.ollama_models = super::ollama::list_models().unwrap_or_default();
+        let initial_backend = if let Some(model) = std::env::var("BOTC_OLLAMA_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            cfg.ollama_models.retain(|id| id != &model);
+            cfg.ollama_models.insert(0, model);
+            Backend::Ollama
+        } else if preset.is_some() {
             Backend::OpenRouter
         } else {
             Backend::Grok
@@ -324,7 +332,7 @@ impl App {
         };
         // Explicit presets keep the requested backend and model on every seat.
         app.reroll_roles();
-        if initial_backend != Backend::OpenRouter {
+        if initial_backend == Backend::Grok {
             app.shuffle_models();
         }
         if let Ok(value) = std::env::var("OPENROUTER_REASONING") {
@@ -405,6 +413,7 @@ impl App {
             (Backend::Grok, &self.cfg.available_models),
             (Backend::Claude, &self.cfg.claude_models),
             (Backend::OpenRouter, &self.cfg.openrouter_models),
+            (Backend::Ollama, &self.cfg.ollama_models),
         ] {
             let available = match backend {
                 Backend::Grok => self.cfg.grok_bin.is_absolute() && self.cfg.grok_bin.exists(),
@@ -412,6 +421,7 @@ impl App {
                     self.cfg.claude_bin.is_absolute() && self.cfg.claude_bin.exists()
                 }
                 Backend::OpenRouter => openrouter_key_present(),
+                Backend::Ollama => true,
             };
             if !available {
                 continue;
@@ -682,6 +692,13 @@ impl App {
     fn open_model_picker(&mut self) {
         self.model_picker = Some(ModelPicker::default());
         self.status.clear();
+        if self.seat_choices[self.setup_row - 1].backend == Backend::Ollama {
+            match super::ollama::list_models() {
+                Ok(list) => self.cfg.ollama_models = list,
+                Err(error) => self.status = error,
+            }
+            return;
+        }
         if self.seat_choices[self.setup_row - 1].backend != Backend::OpenRouter {
             return;
         }
@@ -1083,6 +1100,18 @@ impl App {
                 return;
             }
         }
+        let local: HashSet<_> = self
+            .seat_choices
+            .iter()
+            .filter(|c| c.backend == Backend::Ollama)
+            .map(|c| &c.model)
+            .collect();
+        for model in local {
+            if let Err(error) = super::ollama::require_local(model) {
+                self.status = error;
+                return;
+            }
+        }
         // Refuse to launch without a real botc-agent-mcp binary.
         if !agent_mcp_bin_ok(&self.cfg) {
             let p = resolve_agent_mcp_bin_for_display(&self.cfg);
@@ -1159,6 +1188,13 @@ impl App {
             }
         }
 
+        // A local host can leak hidden conditions in free-text night results.
+        self.cfg.st_choice_mode = if self.seat_choices[0].backend == Backend::Ollama {
+            "random"
+        } else {
+            "host_first"
+        }
+        .into();
         let start_err = {
             let mut st = self.store.lock().unwrap();
             let g = st.get_mut(GameId(game_id)).unwrap();

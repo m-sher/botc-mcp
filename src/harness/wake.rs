@@ -755,7 +755,7 @@ fn wake_json(
     if let Some(m) = morning {
         m.recall(actor, &mut prompt);
     }
-    json!({
+    let mut wake = json!({
         "status": "wake",
         "wake_id": env.wake_id,
         "seq": env.seq,
@@ -765,7 +765,34 @@ fn wake_json(
         "public_summary": public_summary,
         "retry": false,
         "hint": "Take the legal action(s) described in prompt, then call await_turn again. If you see the same wake_id twice, finish the action (redelivery after timeout is normal).",
-    })
+    });
+    if let SchedTarget::Player {
+        task: PlayerTask::Morning { day, count },
+        ..
+    } = &env.target
+    {
+        wake["day"] = json!(day);
+        wake["player_count"] = json!(count);
+    }
+    if let Some(tool) = required_host_tool(&env.target) {
+        wake["required_host_tool"] = json!(tool);
+    }
+    wake
+}
+
+fn required_host_tool(target: &SchedTarget) -> Option<&'static str> {
+    match target {
+        SchedTarget::Host(HostTask::AdvanceNight | HostTask::SkipStuckWake { .. }) => {
+            Some("skip_night_action")
+        }
+        SchedTarget::Host(HostTask::CloseVoting) => Some("close_vote"),
+        SchedTarget::Host(HostTask::EndDay { in_discussion }) => Some(if *in_discussion {
+            "open_nominations"
+        } else {
+            "end_nominations"
+        }),
+        _ => None,
+    }
 }
 
 fn tool_completes_wake(tool: &str, target: &SchedTarget) -> bool {
@@ -794,17 +821,7 @@ fn tool_completes_wake(tool: &str, target: &SchedTarget) -> bool {
         SchedTarget::Host(HostTask::ResolveDecision { .. }) => {
             tool == "host_decide" || tool == "skip_night_action"
         }
-        SchedTarget::Host(HostTask::AdvanceNight) => tool == "skip_night_action",
-        SchedTarget::Host(HostTask::SkipStuckWake { .. }) => tool == "skip_night_action",
-        SchedTarget::Host(HostTask::CloseVoting) => tool == "close_vote",
-        // Discussion→Nominations only: never treat end_nominations as completing
-        // this wake (that would encourage collapsing the nomination window).
-        SchedTarget::Host(HostTask::EndDay {
-            in_discussion: true,
-        }) => tool == "open_nominations",
-        SchedTarget::Host(HostTask::EndDay {
-            in_discussion: false,
-        }) => tool == "end_nominations",
+        SchedTarget::Host(_) => required_host_tool(target) == Some(tool),
     }
 }
 
@@ -1000,6 +1017,8 @@ mod tests {
         for i in 0..5 {
             let wake = poll(&store, &coord, player(i));
             assert_eq!(wake["kind"], "morning_guesses");
+            assert_eq!(wake["player_count"], 5);
+            assert_eq!(wake["day"], 1);
             assert!(wake["prompt"]
                 .as_str()
                 .unwrap()
@@ -1259,10 +1278,9 @@ mod tests {
             }
             assert_eq!(coord.rotation(), usize::from(seat) + 1);
         }
-        assert_eq!(
-            poll(&store, &coord, WakeActor::Host)["kind"],
-            "host_end_day"
-        );
+        let wake = poll(&store, &coord, WakeActor::Host);
+        assert_eq!(wake["kind"], "host_end_day");
+        assert_eq!(wake["required_host_tool"], "end_nominations");
     }
 
     #[test]

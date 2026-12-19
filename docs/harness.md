@@ -6,7 +6,7 @@ It:
 
 1. Creates one shared in-process game (Storyteller authority).
 2. Exposes that game over a **Unix-socket tool RPC**.
-3. Runs a host and one agent per player. Each can use Grok, Claude Code or OpenRouter.
+3. Runs a host and one agent per player. Each can use Grok, Claude Code, OpenRouter or Ollama.
 4. Routes every seat's tools through its own token-bound `botc-agent-mcp` process.
 5. Opens the live Table with a public conversation, vote tracker and operator Grimoire. The Board, Calls, Agent and Split tabs provide more detail.
 
@@ -49,6 +49,42 @@ cargo run --bin botc-tui
 ```
 
 `cargo run --bin botc-tui` alone only ensures `botc-tui` is built. The TUI checks that `botc-agent-mcp` exists at launch and refuses to spawn agents with a clear error if it does not.
+
+### Ollama
+
+Run a local server on `127.0.0.1:11434`. If Ollama is already running, use
+the existing server. Otherwise run this in a separate terminal.
+
+```sh
+OLLAMA_NO_CLOUD=1 OLLAMA_NUM_PARALLEL=1 ollama serve
+```
+
+If WSL exposes the same GPU through both Vulkan and CUDA, set
+`OLLAMA_VULKAN=0 VK_DRIVER_FILES=/dev/null` on the server command to select CUDA.
+
+```sh
+ollama pull qwen3.5:9b
+cargo build --bins
+BOTC_OLLAMA_MODEL=qwen3.5:9b ./target/debug/botc-tui
+```
+
+The preset takes precedence over OpenRouter presets for every seat, including
+the Storyteller. Use the exact name from `ollama list`. Press `+` to add players
+and Enter to launch. For a mixed game, select a seat, choose **Ollama** and
+press `/` to refresh the installed model list. Check assignments after using
+`s`, which can select hosted models from game history.
+
+When Ollama hosts, the engine uses seeded defaults for Storyteller night
+decisions. This keeps free-text model responses from revealing hidden
+conditions to players. The local host still manages day progression.
+
+Local seats use the same scheduled turns and tool permissions as OpenRouter.
+They send prompts to the loopback server directly, without a provider key.
+The runner requests JSON with thinking disabled, a 32,768 token context and
+up to 1,536 generated tokens per action. Use a model that supports JSON output
+and fits in local memory. The stream panel displays action text and the usage
+log records the server's prompt and completion counts. Morning guesses stay
+private. Local models have their own rating keys such as `ollama:qwen3.5:9b`.
 
 ### OpenRouter
 
@@ -174,7 +210,7 @@ OpenRouter shows a request notice, then the model's JSON action and any reasonin
 the provider supplies. Providers that return a single response show the whole
 action at once. Thinking starts collapsed and visibility is independent per agent.
 
-### Expired OpenRouter turns
+### Expired OpenRouter and Ollama turns
 
 Each model request belongs to one scheduled turn. The runner refreshes the seat's
 state before each attempt and checks the turn every half second during inference.
@@ -191,10 +227,9 @@ in parallel. For game actions, `plan_ticks` schedules one actor at a time
 with a host fallback for stalled turns. Each agent waits in `await_turn`
 until it receives instructions for its next action.
 
-The host is **minimal**: it is woken only for genuine Storyteller decisions and stall
-fallbacks. The engine self-drives the rest — a player's `nominate` auto-opens the vote
-(and records the nominator as an automatic yes so they are not offered a Vote turn),
-`vote` auto-closes once everyone has acted, and the day auto-ends into night.
+The host handles Storyteller decisions, phase transitions and stall fallbacks.
+A nomination opens a vote and records the nominator's automatic yes.
+The engine closes voting once everyone has acted.
 
 | Game state | Ticked this turn |
 | --- | --- |
@@ -335,7 +370,7 @@ with no `RPC Host …` between them means the host agent isn't calling any tools
 
 Each agent gets `/tmp/botc-harness-<uuid>/{host,seat0,…}/`:
 
-- Grok uses `.grok/config.toml` and Claude Code uses `.mcp.json`. OpenRouter runs directly in the proxy.
+- Grok uses `.grok/config.toml` and Claude Code uses `.mcp.json`. OpenRouter and Ollama run directly in the proxy.
 - `agent.token` contains the local seat or host credential. The harness creates it with owner-only permissions.
 - `prompt.txt` contains the latest kickoff or reconnect prompt.
 
@@ -377,7 +412,7 @@ this revises the estimate for P2 while leaving every other seat untouched.
 {"updates":[{"seat":2,"role":"Monk","confidence":"high"}]}
 ```
 
-The update neither completes the turn nor resets its timer. OpenRouter can
+The update neither completes the turn nor resets its timer. OpenRouter and Ollama can
 include the same array as a top-level `guess_updates` field alongside a game
 action to avoid another model response. Revisions never substitute for a
 full morning submission.
@@ -403,7 +438,7 @@ time shown. Scores count correct guesses out of the seats guessed.
 
 ## Continuous sessions (`await_turn`)
 
-Agents use long-lived processes. CLI clients can resume their sessions. OpenRouter reconnects by reading the current game state and public log.
+Agents use long-lived processes. CLI clients can resume their sessions. OpenRouter and Ollama reconnect by reading the current game state and public log.
 
 | `status` | Meaning | Agent should |
 | --- | --- | --- |

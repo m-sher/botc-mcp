@@ -39,9 +39,13 @@ cargo clippy --all-targets -- -D warnings
 # MCP server on stdin/stdout (line-delimited JSON-RPC 2.0)
 cargo run --bin botc-mcp
 
-# Monitor Grok, Claude Code and OpenRouter agents
+# Monitor Grok, Claude Code, OpenRouter and Ollama agents
 cargo run --bin botc-tui
 ```
+
+For a [local Ollama table](docs/harness.md#ollama), pull the model, build both
+binaries with `cargo build --bins` and run
+`BOTC_OLLAMA_MODEL=qwen3.5:9b ./target/debug/botc-tui`.
 
 For [OpenRouter setup](docs/harness.md#openrouter), export `OPENROUTER_API_KEY` and
 start the TUI with `OPENROUTER_MODEL=openrouter/auto ./target/debug/botc-tui`.

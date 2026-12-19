@@ -59,7 +59,7 @@ fn awake_actions_use_only_allowed_tools_and_retain_private_context() {
         }
     };
     let mut count = 0;
-    let mut complete = |_: &str, messages: &[Value], _: &mut dyn Write| {
+    let mut complete = |_: &Value, messages: &[Value], _: &mut dyn Write| {
         let user = messages[1]["content"].as_str().unwrap();
         assert!(user.contains("1 evil neighbor"));
         assert!(user.contains("Empath role sheet"));
@@ -136,7 +136,7 @@ fn fatal_api_error_stops_without_retry() {
             Ok(json!({}))
         }
     };
-    let mut complete = |_: &str, _: &[Value], _: &mut dyn Write| Err("API failure".into());
+    let mut complete = |_: &Value, _: &[Value], _: &mut dyn Write| Err("API failure".into());
     let mut output = Vec::new();
     assert_eq!(
         game_loop(false, "", &mut call, &mut complete, &mut output),
@@ -157,7 +157,7 @@ fn repeated_invalid_responses_are_bounded() {
         }
     };
     let mut count = 0;
-    let mut complete = |_: &str, _: &[Value], _: &mut dyn Write| {
+    let mut complete = |_: &Value, _: &[Value], _: &mut dyn Write| {
         count += 1;
         Ok(completion("invalid"))
     };
@@ -194,7 +194,8 @@ fn expired_nomination_returns_to_waiting_without_retrying_or_exiting() {
             other => panic!("stale action {other}"),
         };
         let mut requests = Vec::new();
-        let mut complete = |id: &str, messages: &[Value], _: &mut dyn Write| {
+        let mut complete = |wake: &Value, messages: &[Value], _: &mut dyn Write| {
+            let id = wake["wake_id"].as_str().unwrap();
             requests.push(id.to_owned());
             if id == "new" {
                 let prompt = messages[1]["content"].as_str().unwrap();
