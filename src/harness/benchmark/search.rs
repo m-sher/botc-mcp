@@ -202,6 +202,12 @@ impl Evaluation<'_> {
                 return Err("Fixed table size mismatch".into());
             }
         }
+        let required = if c.allow_subset { 0 } else { c.models.len() };
+        if reverse.is_none() && c.sizes.iter().all(|&n| n < required) {
+            return Err(format!(
+                "{required} selected. Increase seats, remove models or allow a subset."
+            ));
+        }
         let k = c.models.len() + usize::from(c.anchor.is_some());
         let mut rng = ChaCha8Rng::seed_from_u64(c.seed);
 
@@ -211,7 +217,12 @@ impl Evaluation<'_> {
             if cancel() {
                 return Err("Cancelled".into());
             }
-            if t.iter().all(|s| s.model == t[0].model) || !seen.insert(t.clone()) {
+            if t.iter().all(|s| s.model == t[0].model)
+                || c.models[..required]
+                    .iter()
+                    .any(|m| !t.iter().any(|s| &s.model == m))
+                || !seen.insert(t.clone())
+            {
                 return Ok(());
             }
             let x = fit.design(&t);
@@ -223,6 +234,9 @@ impl Evaluation<'_> {
             screen(p.reverse(), &mut scores)?;
         } else {
             for &n in &c.sizes {
+                if n < required {
+                    continue;
+                }
                 let mut local = vec![];
                 let first = fixed.cloned().unwrap_or_else(|| bag(n, &mut rng, 0));
                 let g = first.iter().filter(|s| good(s)).count();
@@ -236,18 +250,22 @@ impl Evaluation<'_> {
                         }
                     }
                 } else {
-                    for i in 0..k {
-                        for j in 0..k {
-                            if i != j {
-                                sets.push((vec![i; g], vec![j; n - g]));
+                    if required == 0 {
+                        for i in 0..k {
+                            for j in 0..k {
+                                if i != j {
+                                    sets.push((vec![i; g], vec![j; n - g]));
+                                }
                             }
                         }
                     }
                     for _ in 0..512 {
-                        sets.push((
-                            (0..g).map(|_| rng.gen_range(0..k)).collect(),
-                            (g..n).map(|_| rng.gen_range(0..k)).collect(),
-                        ));
+                        let mut seats: Vec<_> = (0..required)
+                            .chain((required..n).map(|_| rng.gen_range(0..k)))
+                            .collect();
+                        seats.shuffle(&mut rng);
+                        let evil = seats.split_off(g);
+                        sets.push((seats, evil));
                     }
                 }
                 let bags = if fixed.is_some() {
@@ -336,7 +354,7 @@ impl Evaluation<'_> {
                     .count();
                 let ng = t.iter().filter(|s| good(s) && &s.model == m).count();
                 let ne = t.iter().filter(|s| !good(s) && &s.model == m).count();
-                exposure.push(format!("{m} {ng}G/{ne}E ({count} games)"));
+                exposure.push(format!("{ng} Good  {ne} Evil   {m}   ({count} games)"));
             }
             let mut proposal = Proposal {
                 table: t,
@@ -347,7 +365,7 @@ impl Evaluation<'_> {
                 requests: [0; 2],
                 dollars: None,
                 warnings: vec![],
-                why: exposure.join(", "),
+                why: exposure.join("\n"),
                 bluffs,
                 herring,
                 reverse_of: reverse.as_ref().map(|x| x.1.clone()),
@@ -357,7 +375,12 @@ impl Evaluation<'_> {
         }
         proposals.sort_by(|a, b| b.bits.total_cmp(&a.bits));
         if proposals.is_empty() {
-            return Err("No distinct matchup available".into());
+            return Err(if reverse.is_some() {
+                "Reverse teams would omit a selection. Press R for a new lineup."
+            } else {
+                "No distinct matchup available"
+            }
+            .into());
         }
         let mut matchups = HashSet::new();
         let mut alternatives = Vec::new();
@@ -386,6 +409,42 @@ impl Evaluation<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_target_gets_a_seat_even_in_sampled_large_pools() {
+        let h = History::default();
+        let mut cfg = Config {
+            models: (0..7).map(|i| format!("model-{i}")).collect(),
+            sizes: vec![5, 7],
+            ..Default::default()
+        };
+        let all = h
+            .evaluate(&cfg)
+            .unwrap()
+            .recommend(None, None, || false)
+            .unwrap();
+        assert!(!all.is_empty());
+        for p in all {
+            assert_eq!(p.table.len(), 7);
+            assert!(cfg
+                .models
+                .iter()
+                .all(|m| p.table.iter().any(|s| s.model == *m)));
+        }
+        cfg.sizes = vec![5];
+        assert!(h
+            .evaluate(&cfg)
+            .unwrap()
+            .recommend(None, None, || false)
+            .is_err());
+        cfg.allow_subset = true;
+        let subset = h
+            .evaluate(&cfg)
+            .unwrap()
+            .recommend(None, None, || false)
+            .unwrap();
+        assert_eq!(subset[0].table.len(), 5);
+    }
+
     #[test]
     fn rematch_preserves_markers_and_reverses_model_shares() {
         let h = History::default();

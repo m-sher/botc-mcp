@@ -22,6 +22,8 @@ struct Args {
     sizes: Vec<usize>,
     #[arg(long)]
     anchor: Option<String>,
+    #[arg(long)]
+    include_all: bool,
     #[arg(long, default_value = "42")]
     seed: u64,
     #[arg(long)]
@@ -44,6 +46,7 @@ fn main() -> Result<(), String> {
         },
         sizes: args.sizes,
         anchor: args.anchor,
+        allow_subset: !args.include_all,
         seed: args.seed,
         requests: args.requests,
         dollars: args.dollars,

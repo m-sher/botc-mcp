@@ -449,6 +449,7 @@ impl App {
         }
         let cfg = super::benchmark::Config {
             models: pool.iter().map(SeatChoice::key).collect(),
+            allow_subset: true,
             sizes: vec![self.player_count],
             ..Default::default()
         };

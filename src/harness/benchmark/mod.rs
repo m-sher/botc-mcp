@@ -35,6 +35,7 @@ fn pool() -> Vec<Character> {
 pub struct Config {
     pub models: Vec<String>,
     pub anchor: Option<String>,
+    pub allow_subset: bool,
     pub sizes: Vec<usize>,
     pub seed: u64,
     pub requests: Option<u64>,
@@ -46,6 +47,7 @@ impl Default for Config {
         Self {
             models: vec![],
             anchor: None,
+            allow_subset: false,
             sizes: vec![7],
             seed: 42,
             requests: None,
