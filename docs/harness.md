@@ -188,6 +188,20 @@ For an unlisted Claude model, press `/`, type or paste a full versioned ID
 such as `claude-opus-5-5`, then press Tab. The ID stays in the picker for this
 session. Claude Code determines access when the agent runs.
 
+For a Claude subscription, sign in with `claude auth login --claudeai`.
+On Linux the harness checks the login in `$CLAUDE_CONFIG_DIR` or
+`~/.claude` before launching any players. When the access token has less
+than five minutes left, the harness asks Claude Code to refresh it once
+for the table. The same check runs on reconnect. Each Claude process gets
+the access token and a separate configuration directory. The refresh
+token stays out of seat directories.
+
+If refresh fails, sign in again and retry the launch. Setting
+`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` bypasses stored login
+refresh. Replace expired environment credentials before restarting the TUI.
+See [Claude Code authentication](https://code.claude.com/docs/en/authentication)
+and [OAuth environment variables](https://code.claude.com/docs/en/env-vars).
+
 OpenRouter supports its catalog and exact IDs. Each agent keeps its selection across reconnects.
 
 ### Benchmark mode

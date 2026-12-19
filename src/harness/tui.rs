@@ -1250,10 +1250,6 @@ impl App {
             return;
         }
 
-        self.game_id = Some(game_id);
-        self.wake.set_game_id(game_id);
-        self.host_token = Some(created.host_token.clone());
-
         // Register token → actor labels so the action feed can name each caller.
         let mut labels = std::collections::HashMap::new();
         labels.insert(
@@ -1329,6 +1325,9 @@ impl App {
 
         match AgentPool::prepare(&self.cfg, configs) {
             Ok(mut pool) => {
+                self.game_id = Some(game_id);
+                self.wake.set_game_id(game_id);
+                self.host_token = Some(created.host_token);
                 // Ranking corpus: log the full seat↔model↔role table once at start.
                 {
                     let st = self.store.lock().unwrap();

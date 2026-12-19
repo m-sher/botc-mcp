@@ -1,5 +1,6 @@
 //! Spawn headless agent sessions with per-agent MCP access.
 
+mod claude_auth;
 mod claude_models;
 pub(crate) use claude_models::valid_claude_id;
 
@@ -272,7 +273,9 @@ pub fn parse_grok_models_output(stdout: &str) -> (Vec<String>, Option<String>) {
 /// On failure (binary missing, non-zero exit, empty parse) returns an empty list
 /// and `None` — the caller should keep whatever `model` it already has.
 pub fn discover_models(grok_bin: &Path) -> (Vec<String>, Option<String>) {
-    let output = match Command::new(grok_bin)
+    let mut cmd = Command::new(grok_bin);
+    claude_auth::clear_oauth(&mut cmd);
+    let output = match cmd
         .arg("models")
         .env_remove("OPENROUTER_API_KEY")
         .stdout(Stdio::piped())
@@ -695,6 +698,7 @@ pub struct LiveAgent {
 }
 
 pub struct AgentPool {
+    auth: claude_auth::Auth,
     pub agents: Vec<LiveAgent>,
     pub cfg: HarnessConfig,
 }
@@ -710,6 +714,11 @@ pub enum TickOutcome {
 
 impl AgentPool {
     pub fn prepare(cfg: &HarnessConfig, agents: Vec<AgentConfig>) -> std::io::Result<Self> {
+        let auth = if agents.iter().any(|a| a.backend == Backend::Claude) {
+            claude_auth::Auth::prepare(&cfg.claude_bin)?
+        } else {
+            claude_auth::Auth::default()
+        };
         fs::create_dir_all(&cfg.work_root)?;
         let mut live = Vec::new();
         for a in agents {
@@ -746,6 +755,7 @@ impl AgentPool {
             });
         }
         Ok(Self {
+            auth,
             agents: live,
             cfg: cfg.clone(),
         })
@@ -767,7 +777,7 @@ impl AgentPool {
                     n_players,
                 ),
             };
-            match spawn_tick(&self.cfg, agent, &prompt) {
+            match spawn_tick(&self.cfg, &mut self.auth, agent, &prompt) {
                 Ok(TickOutcome::Spawned) => n += 1,
                 Ok(TickOutcome::SkippedStillRunning) => {}
                 Err(e) => last_err = Some(e),
@@ -797,7 +807,7 @@ impl AgentPool {
                     public_summary,
                 ),
             };
-            match spawn_tick(&self.cfg, agent, &prompt) {
+            match spawn_tick(&self.cfg, &mut self.auth, agent, &prompt) {
                 Ok(TickOutcome::Spawned) => n += 1,
                 Ok(TickOutcome::SkippedStillRunning) => {}
                 Err(e) => last_err = Some(e),
@@ -852,7 +862,7 @@ impl AgentPool {
                     )
                 }
             };
-            match spawn_tick(&self.cfg, &mut self.agents[idx], &prompt) {
+            match spawn_tick(&self.cfg, &mut self.auth, &mut self.agents[idx], &prompt) {
                 Ok(TickOutcome::Spawned) => n += 1,
                 Ok(TickOutcome::SkippedStillRunning) => {}
                 Err(e) => last_err = Some(e),
@@ -894,7 +904,7 @@ impl AgentPool {
             }
             let prompt =
                 prompts::reconnect_await_loop(&agent.config.display_name, agent.config.game_id);
-            match spawn_tick(&self.cfg, agent, &prompt) {
+            match spawn_tick(&self.cfg, &mut self.auth, agent, &prompt) {
                 Ok(TickOutcome::Spawned) => {
                     agent.reconnects = agent.reconnects.saturating_add(1);
                     report.respawned += 1;
@@ -1121,11 +1131,8 @@ pub fn build_claude_tick_args(
     args
 }
 
-/// Isolate a claude child from the operator's global config/creds AND from the fact
-/// that the harness itself runs inside claude-code. HOME redirects `~/.claude.json`,
-/// `~/.claude`, `~/.cursor`; `CLAUDE_CONFIG_DIR` (which outranks HOME) is pinned to the
-/// isolated dir; inherited nested-session / egress-redirect vars are scrubbed so the
-/// child is a clean top-level session on the operator's own account.
+/// Give each Claude child a separate configuration directory and clear inherited
+/// session and routing settings.
 fn claude_env(cmd: &mut Command, iso_home: &Path) {
     cmd.env("HOME", iso_home)
         .env("CLAUDE_CONFIG_DIR", iso_home.join(".claude"))
@@ -1228,39 +1235,7 @@ fn write_claude_mcp_config(
         workdir.join(".mcp.json"),
         serde_json::to_string_pretty(&config).unwrap_or_default(),
     )?;
-    seed_claude_auth(workdir);
     Ok(())
-}
-
-/// Seed the claude child's isolated config dir with the operator's subscription
-/// credential so a headless session authenticates after HOME/CLAUDE_CONFIG_DIR are
-/// redirected. No-op when `ANTHROPIC_API_KEY` is set (that path needs no on-disk
-/// secret). Best-effort, mode 0600, under the work root (removed on quit).
-fn seed_claude_auth(workdir: &Path) {
-    if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
-        return;
-    }
-    let Some(home) = std::env::var_os("HOME") else {
-        crate::dlog!("CLAUDE AUTH copy skipped: no HOME in harness env");
-        return;
-    };
-    let src = PathBuf::from(home).join(".claude/.credentials.json");
-    let dst_dir = workdir.join(".claude");
-    let _ = fs::create_dir_all(&dst_dir);
-    let dst = dst_dir.join(".credentials.json");
-    if let Err(e) = fs::copy(&src, &dst) {
-        crate::dlog!(
-            "CLAUDE AUTH copy {} -> {} failed: {e}",
-            src.display(),
-            dst.display()
-        );
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
-    }
 }
 
 fn resolve_agent_mcp_bin(cfg: &HarnessConfig) -> PathBuf {
@@ -1406,6 +1381,7 @@ fn configure_chat_command(bin: &Path, cfg: &HarnessConfig, agent: &LiveAgent) ->
 /// (binary + argv + env + stdin) and the per-format stream parsers differ per backend.
 fn spawn_tick(
     cfg: &HarnessConfig,
+    auth: &mut claude_auth::Auth,
     agent: &mut LiveAgent,
     prompt: &str,
 ) -> std::io::Result<TickOutcome> {
@@ -1477,6 +1453,11 @@ fn spawn_tick(
         Backend::OpenRouter | Backend::Ollama => configure_chat_command(&bin, cfg, agent),
     };
 
+    if backend == Backend::Claude {
+        auth.apply(&bin, &mut cmd)?;
+    } else {
+        claude_auth::clear_oauth(&mut cmd);
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -2861,12 +2842,11 @@ Available models:
             work_root: root.clone(),
             socket_path: root.join("engine.sock"),
             grok_bin: "/bin/true".into(),
-            claude_bin: root.join("missing-claude"),
             ..Default::default()
         };
         let configs = [
             (AgentRole::Host, Backend::Grok),
-            (AgentRole::Player { seat: SeatId(0) }, Backend::Claude),
+            (AgentRole::Player { seat: SeatId(0) }, Backend::Grok),
             (AgentRole::Player { seat: SeatId(1) }, Backend::Grok),
         ]
         .into_iter()
@@ -2881,6 +2861,7 @@ Available models:
         .collect();
         let mut pool = AgentPool::prepare(&cfg, configs).unwrap();
         pool.agents[0].reconnects = MAX_RECONNECTS;
+        fs::remove_dir_all(&pool.agents[1].workdir).unwrap();
 
         let report = pool.ensure_alive();
         assert_eq!(report.capped, ["Host"]);

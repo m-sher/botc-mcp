@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -70,10 +70,7 @@ fn cached_models(dir: &Path) -> Option<Vec<String>> {
 }
 
 fn discover() -> Option<Vec<String>> {
-    let root = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))?;
+    let root = super::claude_auth::config_dir()?;
     cached_models(&root.join("cache/model-catalog"))
 }
 
