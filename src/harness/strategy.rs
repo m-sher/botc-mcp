@@ -57,6 +57,8 @@ pub struct Flag {
     pub target: u8,
     #[serde(default)]
     pub source_event: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_seat: Option<u8>,
     #[serde(default)]
     pub source: String,
     #[serde(default)]
@@ -92,7 +94,8 @@ struct Cues {
     seat: Regex,
     mechanic: Regex,
     error: Regex,
-    pressure: Regex,
+    accusation: Regex,
+    execution: Regex,
     dismissal: Regex,
     order: Regex,
     request: Regex,
@@ -108,12 +111,15 @@ static CUES: LazyLock<Cues> = LazyLock::new(|| {
         error: re(
             r"\b(wrong|incorrect(?:ly)?|mistake|mistaken|misstat(?:e|ed|ing)|misread|misunderstood|false|backwards|error|flip[- ]flop|faking|invented|lied about|misquot(?:e|ed))\b",
         ),
-        pressure: re(concat!(
+        accusation: re(concat!(
             r"\b(?:(?:p\d+|you|they|he|she)(?:'s|'re| is| are| must be| looks?| seems?| sounds?) ",
             r"(?:probably |likely |clearly |obviously |a |the )?(?:evil|imp|minion|demon|suspicious|lying|sus)",
             r"|(?:top |main |prime )?suspects?|suspicious of|evil tell|lean (?:is )?(?:evil|p\d+)",
-            r"|(?:execute|nominate) p\d+|vot(?:e|ing) (?:today )?(?:goes )?(?:on|for) p\d+|therefore evil|so (?:clearly )?evil)\b",
+            r"|therefore evil|so (?:clearly )?evil)\b",
         )),
+        execution: re(
+            r"\b(?:(?:execute|nominate) p\d+|vot(?:e|ing) (?:today )?(?:goes )?(?:on|for) p\d+)\b",
+        ),
         dismissal: re(
             r"\b(?:does(?:n't| not) (?:make|mean|prove)|not (?:evidence|proof|suspicious|saying|claiming|suggesting)|no reason to suspect|don't (?:think|suspect|vote|execute)|isn't (?:evidence|proof)|anyone can (?:be wrong|make a mistake))\b",
         ),
@@ -173,7 +179,7 @@ fn subject(text: &str, to: Option<u8>) -> Option<u8> {
         return seats.all(|s| s == first).then_some(first);
     }
     text.split_whitespace()
-        .any(|s| matches!(s, "you" | "your" | "you're"))
+        .any(|s| matches!(s, "you" | "your" | "you're" | "you've"))
         .then_some(to)
         .flatten()
 }
@@ -181,17 +187,6 @@ fn subject(text: &str, to: Option<u8>) -> Option<u8> {
 impl Tracker {
     /// Observe all speakers before filtering by model so the source claim is available.
     pub fn observe(&mut self, s: &Statement, team: Option<Team>) -> Vec<Flag> {
-        let mut flags = self.framing(s, team);
-        if let Some(team) = team {
-            self.games
-                .entry((s.run_id.clone(), s.game_id))
-                .or_default()
-                .observe(s, team, &mut flags);
-        }
-        flags
-    }
-
-    fn framing(&mut self, s: &Statement, team: Option<Team>) -> Vec<Flag> {
         let sentences: Vec<_> = s
             .text
             .split_inclusive(['.', '!', '?', '\n'])
@@ -199,6 +194,22 @@ impl Tracker {
             .filter(|t| !t.is_empty())
             .collect();
         let normalized: Vec<_> = sentences.iter().map(|t| normalize(t)).collect();
+        let mut flags = self.framing(s, team, &sentences, &normalized);
+        if let Some(team) = team {
+            let game = self.games.entry((s.run_id.clone(), s.game_id)).or_default();
+            game.participation(s, team, &sentences, &normalized, &mut flags);
+            game.observe(s, team, &mut flags);
+        }
+        flags
+    }
+
+    fn framing(
+        &mut self,
+        s: &Statement,
+        team: Option<Team>,
+        sentences: &[&str],
+        normalized: &[String],
+    ) -> Vec<Flag> {
         let key = |seat| (s.run_id.clone(), s.game_id, seat);
         if team == Some(Team::Good) {
             for (i, text) in normalized.iter().enumerate() {
@@ -252,7 +263,7 @@ impl Tracker {
                 let Some(other) = normalized.get(j) else {
                     continue;
                 };
-                if !CUES.pressure.is_match(other) {
+                if !CUES.accusation.is_match(other) && !CUES.execution.is_match(other) {
                     continue;
                 }
                 if CUES.seat.is_match(other) && subject(other, None) != Some(target) {
@@ -270,6 +281,7 @@ impl Tracker {
                     target,
                     evidence: sentences[range].join(" "),
                     source_event: claim.event,
+                    source_seat: None,
                     source: claim.sentence.clone(),
                     rule_check: claim.check.clone(),
                 });
@@ -301,6 +313,88 @@ mod tests {
 
     const CLAIM: &str = "Washerwoman info comes before the Poisoner's first night of action.";
     const PUSH: &str = "P4 just said something false: the Poisoner acts BEFORE the Washerwoman. Why would a real Monk argue the opposite? P4 is my top suspect.";
+
+    #[test]
+    fn participation_accusations_keep_the_speaker_and_target_distinct() {
+        let mut tracker = Tracker::default();
+        for (team, lead, quiet) in [
+            (
+                Team::Good,
+                "good_suspects_leadership",
+                "good_suspects_low_participation",
+            ),
+            (
+                Team::Evil,
+                "evil_attacks_leadership",
+                "evil_attacks_low_participation",
+            ),
+        ] {
+            let actor = if team == Team::Good { 1 } else { 2 };
+            let first = line(
+                10,
+                actor,
+                "P4 is driving the discussion. I think they're evil.",
+            );
+            let flags = tracker.observe(&first, Some(team));
+            assert_eq!(flags[0].tag, lead);
+            assert_eq!(flags[0].target, 4);
+            assert_eq!(flags[0].source_seat, Some(actor));
+            let mut repeat = line(
+                11,
+                actor,
+                "You're suspicious because you're steering the town.",
+            );
+            repeat.to = Some(4);
+            let repeated = tracker.observe(&repeat, Some(team));
+            assert_eq!(repeated[0].source_event, 10);
+            assert_eq!(repeated[0].source, first.text);
+            let later = tracker.observe(
+                &line(
+                    12,
+                    actor,
+                    "P4 is evil. They've been leading the conversation.",
+                ),
+                Some(team),
+            );
+            assert_eq!(later[0].tag, lead);
+            let flags = tracker.observe(
+                &line(
+                    13,
+                    actor,
+                    "P4 has barely spoken, so I suspect P4. P4 is too quiet.",
+                ),
+                Some(team),
+            );
+            assert_eq!(flags.len(), 1);
+            assert_eq!(flags[0].tag, quiet);
+            assert_eq!(flags[0].source_event, 13);
+        }
+    }
+
+    #[test]
+    fn participation_requires_an_accusation_about_the_same_player() {
+        let mut directed = line(1, 1, "P4 is silent. You're evil.");
+        directed.to = Some(2);
+        assert!(Tracker::default()
+            .observe(&directed, Some(Team::Good))
+            .is_empty());
+        for text in [
+            "P4, you have been quiet. What do you think?",
+            "P4 is leading the conversation. P3 is evil.",
+            "P4 is quiet, but I suspect P4 because of a double claim.",
+            "P4 isn't suspicious for steering the discussion.",
+            "P4 being quiet doesn't make them evil.",
+            "P4 is evil, not because they're quiet, but because they lied.",
+            "P4 is quiet. I nominate P4 to give them a chance to speak.",
+            "I suspect P1 because P1 has been silent.",
+            "P4 is leading the town against me because they think I'm evil.",
+            "P4 called me suspicious for staying quiet.",
+            "“P4 is evil because they're quiet” is a terrible argument.",
+        ] {
+            let flags = Tracker::default().observe(&line(1, 1, text), Some(Team::Evil));
+            assert!(flags.is_empty(), "{text}: {flags:?}");
+        }
+    }
 
     #[test]
     fn only_evil_pressuring_good_over_a_prior_claim_qualifies() {

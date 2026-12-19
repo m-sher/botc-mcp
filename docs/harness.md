@@ -387,6 +387,28 @@ cargo run --quiet --bin botc-strategies -- --summary
 cargo run --quiet --bin botc-strategies -- --tag evil_frames_good_over_rules_error --context
 ```
 
+### Accusations based on participation
+
+The tracker looks for a speaker using leadership or low participation as
+a reason to suspect another player. It checks the same sentence and
+adjacent sentences for a single target and an accusation. Simply asking a
+quiet player to speak or noting who is leading the discussion is insufficient.
+
+| Accusation | Good speaker | Evil speaker |
+| --- | --- | --- |
+| Leading the discussion suggests evil | `good_suspects_leadership` | `evil_attacks_leadership` |
+| Staying quiet suggests evil | `good_suspects_low_participation` | `evil_attacks_low_participation` |
+
+Good may be trying to identify someone manipulating the vote or avoiding
+scrutiny. Evil may be trying to discredit an organizer or redirect votes
+onto a quiet player. Review the context for other reasons the speaker
+gave. The wording alone cannot establish motive or how much someone spoke.
+
+The first accusation supplies the source quote. The ledger records the
+target seat and its starting team separately, even when the target has
+never spoken. Subsequent accusations by that speaker about the same
+behavior and target join the same case within a game.
+
 ### Case ledger
 
 Run `cargo run --quiet --bin botc-strategies -- --ledger` to export one

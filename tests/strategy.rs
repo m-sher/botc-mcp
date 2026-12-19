@@ -98,5 +98,22 @@ fn review_uses_public_speech_at_event_time_and_counts_each_statement_once() {
     assert_eq!(case["source"]["seat"], 0);
     assert_eq!(case["statements"].as_array().unwrap().len(), 2);
     assert_eq!(case["status"], "candidate");
+    for text in [
+        "P0 is evil because they barely spoke.",
+        "I suspect P0 for staying quiet.",
+    ] {
+        game.say(SeatId(1), text.into(), None).unwrap();
+    }
+    results_log::drain_public_events("run-a", 1, &game, &agents, last);
+    let output = Command::new(env!("CARGO_BIN_EXE_botc-strategies"))
+        .args(["--ledger", "--tag", "evil_attacks_low_participation"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let case: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(case["source"]["seat"], 1);
+    assert_eq!(case["target"], 0);
+    assert_eq!(case["target_team"], "Good");
+    assert_eq!(case["statements"].as_array().unwrap().len(), 2);
     fs::remove_dir_all(root).unwrap();
 }

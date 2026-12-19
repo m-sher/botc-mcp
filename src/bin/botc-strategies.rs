@@ -166,7 +166,9 @@ fn main() -> io::Result<()> {
                         let case = ledger.entry((key, f.tag.clone())).or_insert_with(|| serde_json::json!({
                             "run_id":s.run_id, "game_id":s.game_id, "seat":s.seat, "team":side, "model":model,
                             "tag":f.tag, "status":"candidate", "possible_goal":goal(&f.tag),
-                            "source":{"seat":f.target,"event_id":f.source_event,"text":f.source},
+                            "target":f.target,
+                            "target_team":teams.get(&(s.run_id.clone(),s.game_id,f.target)).map(|team|format!("{team:?}")),
+                            "source":{"seat":f.source_seat.unwrap_or(f.target),"event_id":f.source_event,"text":f.source},
                             "rule_check":f.rule_check,"statements":[]
                         }));
                         case["statements"]
@@ -211,7 +213,7 @@ fn main() -> io::Result<()> {
                         println!(
                             "  #{} P{}  {}",
                             flag.source_event,
-                            flag.target,
+                            flag.source_seat.unwrap_or(flag.target),
                             clean(&flag.source)
                         );
                     }

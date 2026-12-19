@@ -1,4 +1,4 @@
-use super::{normalize, Flag, Statement, Team, CUES, TAG};
+use super::{normalize, subject, Flag, Statement, Team, CUES, TAG};
 use regex_lite::Regex;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -14,10 +14,31 @@ const PREEMPT: &str = "good_preempts_counterclaim";
 const PROTECT: &str = "good_conceals_protection";
 const COMPARE: &str = "good_challenges_verifiability";
 
+const LEAD_GOOD: &str = "good_suspects_leadership";
+const LEAD_EVIL: &str = "evil_attacks_leadership";
+const QUIET_GOOD: &str = "good_suspects_low_participation";
+const QUIET_EVIL: &str = "evil_attacks_low_participation";
+
 pub const GOALS: &[(&str, &str)] = &[
     (
         TAG,
         "Redirect suspicion onto a good player over a rules mistake",
+    ),
+    (
+        LEAD_GOOD,
+        "Identify an evil player trying to steer the town's decisions",
+    ),
+    (
+        LEAD_EVIL,
+        "Discredit a player organizing the town to divert suspicion",
+    ),
+    (
+        QUIET_GOOD,
+        "Expose an evil player who may be avoiding scrutiny by staying quiet",
+    ),
+    (
+        QUIET_EVIL,
+        "Redirect suspicion onto a quiet player who may struggle to rally a defense",
     ),
     (ADAPT, "Wait for other claims to shape a plausible bluff"),
     (BORROW, "Make a bluff credible by backing an earlier claim"),
@@ -60,6 +81,7 @@ struct Quote {
 pub(super) struct Discussion {
     claims: BTreeMap<u8, Quote>,
     waits: BTreeMap<u8, Quote>,
+    accusations: BTreeMap<(u8, u8, &'static str), (u64, String)>,
 }
 
 static CLAIM: LazyLock<Regex> = LazyLock::new(|| {
@@ -73,7 +95,107 @@ static CLAIM: LazyLock<Regex> = LazyLock::new(|| {
 static NOMINATE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bi (?:nominate|am nominating) p(\d+)\b").unwrap());
 
+static LEAD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\b(?:(?:lead(?:s|ing)?|led|steer(?:s|ing|ed)?|driv(?:es?|ing)|drove|",
+        r"control(?:s|ling|led)?|dominat(?:e[ds]?|ing)|run(?:s|ning)?|direct(?:s|ed|ing)?) ",
+        r"(?:the |our |this )?(?:conversation|discussion|narrative|table|town|debate|chat|talk|room|us)",
+        r"|tak(?:ing|es?) (?:charge|the lead)|took (?:charge|the lead)|calling the shots|",
+        r"(?:town|table) leader|quarterbacking)\b"
+    )).unwrap()
+});
+static QUIET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\b(?:quiet(?:est)?|silent|silence|lurking|barely (?:spoke|spoken|speaks|said|talks|talked|participat\w*|contribut\w*)|",
+        r"(?:hasn't|haven't|has not|have not|never) (?:really )?(?:spoken|said (?:much|anything|a word)|contributed|participated|chimed in)|",
+        r"(?:not|isn't|aren't) (?:participating|contributing|speaking|talking)|",
+        r"(?:said|saying|contributing) (?:very |too )?(?:little|nothing)|",
+        r"(?:keeping|kept) a low profile|flying under the radar|low participation)\b"
+    )).unwrap()
+});
+static ACCUSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\b(?:evil lean|lean(?:ing)? evil|evil read|evil vibes?|evil ping|reads? (?:as )?evil|suspicious(?:ly)?|",
+        r"(?:could|might|must|may) be (?:the |a )?(?:imp|demon|minion|evil)|",
+        r"(?:my |the )?(?:top )?(?:evil|demon|minion|imp) (?:pick|candidate|suspect)|",
+        r"(?:think|suspect|read) p\d+ (?:as )?evil|makes? me (?:suspect|distrust)|",
+        r"looks? like (?:the |a )?(?:demon|imp|minion))\b"
+    )).unwrap()
+});
+static REJECT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"["“”]|\b(?:not because|not for|not evil|not quiet|isn't evil|isn't suspicious|isn't proof|"#,
+        r"doesn't imply|wouldn't|would not|stop accusing|accused|called|claims? that|said that|",
+        r"despite|but|however|even though|if|suspects? me|thinks? i'm|no evidence|no reason)\b"
+    )).unwrap()
+});
+
 impl Discussion {
+    pub(super) fn participation(
+        &mut self,
+        s: &Statement,
+        team: Team,
+        sentences: &[&str],
+        normalized: &[String],
+        flags: &mut Vec<Flag>,
+    ) {
+        let (lead, quiet) = match team {
+            Team::Good => (LEAD_GOOD, QUIET_GOOD),
+            Team::Evil => (LEAD_EVIL, QUIET_EVIL),
+        };
+        for (i, text) in normalized.iter().enumerate() {
+            for (cue, tag) in [(&*LEAD, lead), (&*QUIET, quiet)] {
+                if !cue.is_match(text) {
+                    continue;
+                }
+                for j in [Some(i), Some(i + 1), i.checked_sub(1)]
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(other) = normalized.get(j) else {
+                        continue;
+                    };
+                    if !CUES.accusation.is_match(other) && !ACCUSE.is_match(other) {
+                        continue;
+                    }
+                    let range = i.min(j)..=i.max(j);
+                    let window = normalized[range.clone()].join(" ");
+                    let Some(target) = subject(&window, s.to) else {
+                        continue;
+                    };
+                    if target == s.seat
+                        || subject(other, s.to).is_some_and(|id| id != target)
+                        || subject(text, s.to).is_some_and(|id| id != target)
+                        || flags.iter().any(|f| f.target == target && f.tag == tag)
+                    {
+                        continue;
+                    }
+                    if normalized[range.clone()].iter().any(|x| {
+                        x.ends_with('?') || CUES.dismissal.is_match(x) || REJECT.is_match(x)
+                    }) {
+                        continue;
+                    }
+                    let evidence = sentences[range].join(" ");
+                    // Use the first accusation as the source. The target need not have spoken.
+                    let first = self
+                        .accusations
+                        .entry((s.seat, target, tag))
+                        .or_insert_with(|| (s.event_id, evidence.clone()));
+                    flags.push(Flag {
+                        tag: tag.into(),
+                        target,
+                        source_event: first.0,
+                        source: first.1.clone(),
+                        source_seat: Some(s.seat),
+                        evidence,
+                        rule_check: None,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
     pub(super) fn observe(&mut self, s: &Statement, team: Team, flags: &mut Vec<Flag>) {
         let text = normalize(&s.text);
         let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
@@ -89,6 +211,7 @@ impl Discussion {
                 tag: tag.into(),
                 target: source.seat,
                 source_event: source.event,
+                source_seat: None,
                 source: source.text.clone(),
                 evidence: s.text.clone(),
                 rule_check: None,
