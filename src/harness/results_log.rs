@@ -232,7 +232,7 @@ fn host_backend(agents: &[AgentConfig]) -> String {
         .iter()
         .find(|a| matches!(a.role, AgentRole::Host))
         .map(|a| a.backend.as_str().to_string())
-        .unwrap_or_else(|| "grok".to_string())
+        .unwrap_or_else(|| "engine".to_string())
 }
 
 fn model_for_seat(agents: &[AgentConfig], seat: SeatId) -> String {
@@ -285,7 +285,19 @@ pub fn log_game_start(
     seed: u64,
     st_choice_mode: &str,
 ) {
+    start_record(run_id, game_id, game, agents, seed, st_choice_mode, None);
+}
+pub(super) fn start_record(
+    run_id: &str,
+    game_id: u64,
+    game: &Game,
+    agents: &[AgentConfig],
+    seed: u64,
+    st_choice_mode: &str,
+    benchmark: Option<Value>,
+) {
     emit(json!({
+        "benchmark":benchmark,
         "event": "game_start",
         "run_id": run_id,
         "game_id": game_id,

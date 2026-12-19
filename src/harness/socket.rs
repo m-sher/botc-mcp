@@ -307,6 +307,38 @@ fn dispatch(
     }
 }
 
+/// Run the host's scheduled transition through the same atomic gate as a model host.
+pub fn engine_turn(
+    store: &SharedStore,
+    wake: &WakeCoordinator,
+    log: &ActionLog,
+    token: &str,
+    game_id: u64,
+) -> Result<Option<&'static str>, String> {
+    let task = wake.await_turn(store, WakeActor::Host, "Engine", std::time::Duration::ZERO);
+    let Some(name) = task["required_host_tool"].as_str() else {
+        return Ok(None);
+    };
+    let args = json!({"game_id":game_id,"host_token":token});
+    let result = invoke_game_tool(
+        store,
+        wake,
+        name,
+        &args,
+        Some(token),
+        task["wake_id"].as_str(),
+    )?;
+    if mcp_result_is_error(&result) {
+        return Err(mcp_error_message(&result));
+    }
+    log.record_rpc(Some(token), name, &args, true, None, None);
+    Ok(match task["kind"].as_str() {
+        Some("host_skip_stuck") => Some("night default"),
+        Some("host_close_vote") => Some("forced vote"),
+        _ => None,
+    })
+}
+
 fn invoke_game_tool(
     store: &SharedStore,
     wake: &WakeCoordinator,

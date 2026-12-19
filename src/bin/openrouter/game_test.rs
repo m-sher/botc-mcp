@@ -9,6 +9,15 @@ use std::sync::{mpsc, Arc};
 
 #[test]
 fn scripted_openrouter_table_plays_through_the_socket_to_a_win() {
+    play(false);
+}
+
+#[test]
+fn scripted_benchmark_plays_without_a_model_host() {
+    play(true);
+}
+
+fn play(engine: bool) {
     use Character::*;
     let names = (0..5).map(|i| format!("P{i}")).collect();
     let lobby = Game::create_with_salt(names, 123, 0).unwrap();
@@ -24,6 +33,11 @@ fn scripted_openrouter_table_plays_through_the_socket_to_a_win() {
         &lobby.host_token,
         StartOpts {
             assignments: Some(assignments),
+            st_choice_mode: if engine {
+                botc_mcp::game::StChoiceMode::Random
+            } else {
+                Default::default()
+            },
             ..Default::default()
         },
     )
@@ -45,7 +59,7 @@ fn scripted_openrouter_table_plays_through_the_socket_to_a_win() {
     for (i, token) in lobby
         .player_tokens
         .into_iter()
-        .chain([lobby.host_token])
+        .chain((!engine).then_some(lobby.host_token.clone()))
         .enumerate()
     {
         let mut client = SocketClient::connect(&path).unwrap();
@@ -134,7 +148,26 @@ fn scripted_openrouter_table_plays_through_the_socket_to_a_win() {
         }));
     }
     drop(send);
-    let completed = (0..6).try_for_each(|_| {
+    if engine {
+        let log = ActionLog::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while store.lock().unwrap().get(id).unwrap().winner.is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            assert_eq!(
+                botc_mcp::harness::socket::engine_turn(
+                    &store,
+                    &wake,
+                    &log,
+                    lobby.host_token.as_str(),
+                    id.0
+                )
+                .unwrap(),
+                None
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let completed = (0..workers.len()).try_for_each(|_| {
         recv.recv_timeout(Duration::from_secs(30))
             .map_err(|e| e.to_string())?
     });

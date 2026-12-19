@@ -143,6 +143,7 @@ enum View {
 }
 
 struct App {
+    controlled: Option<super::benchmark::Proposal>,
     view: View,
     guesses: guesses::Viewport,
     split_guesses: guesses::Viewport,
@@ -275,6 +276,7 @@ impl App {
         };
         let player_count = 5;
         let mut app = Self {
+            controlled: None,
             focus: Focus::Setup,
             view: View::Overview,
             guesses: Default::default(),
@@ -1159,7 +1161,11 @@ impl App {
         self.cfg.agent_mcp_bin = find_agent_mcp_bin();
 
         self.player_names = (0..self.player_count).map(|i| format!("P{i}")).collect();
-        let seed = self.cfg.seed.unwrap_or(42);
+        let seed = if self.controlled.is_some() {
+            rand::random()
+        } else {
+            self.cfg.seed.unwrap_or(42)
+        };
         let created = match Game::create(self.player_names.clone(), seed) {
             Ok(c) => c,
             Err(e) => {
@@ -1189,12 +1195,13 @@ impl App {
         }
 
         // A local host can leak hidden conditions in free-text night results.
-        self.cfg.st_choice_mode = if self.seat_choices[0].backend == Backend::Ollama {
-            "random"
-        } else {
-            "host_first"
-        }
-        .into();
+        self.cfg.st_choice_mode =
+            if self.controlled.is_some() || self.seat_choices[0].backend == Backend::Ollama {
+                "random"
+            } else {
+                "host_first"
+            }
+            .into();
         let start_err = {
             let mut st = self.store.lock().unwrap();
             let g = st.get_mut(GameId(game_id)).unwrap();
@@ -1211,6 +1218,12 @@ impl App {
                 &created.host_token,
                 StartOpts {
                     assignments,
+                    red_herring: self.controlled.as_ref().and_then(|p| p.herring.map(SeatId)),
+                    demon_bluffs: self
+                        .controlled
+                        .as_ref()
+                        .filter(|p| !p.bluffs.is_empty())
+                        .map(|p| p.bluffs.clone()),
                     st_choice_mode: if self.cfg.st_choice_mode == "random" {
                         StChoiceMode::Random
                     } else {
@@ -1264,14 +1277,17 @@ impl App {
         // Per-session backend+model from the setup picker (index 0 = host, 1+i = P{i}).
         let choice_for = |slot: usize| -> SeatChoice { self.seat_choices[slot].clone() };
         let host_choice = choice_for(0);
-        let mut configs = vec![AgentConfig {
-            role: AgentRole::Host,
-            display_name: "Storyteller".into(),
-            token: created.host_token.as_str().to_string(),
-            game_id,
-            model: host_choice.model,
-            backend: host_choice.backend,
-        }];
+        let mut configs = vec![];
+        if self.controlled.is_none() {
+            configs.push(AgentConfig {
+                role: AgentRole::Host,
+                display_name: "Storyteller".into(),
+                token: created.host_token.as_str().to_string(),
+                game_id,
+                model: host_choice.model,
+                backend: host_choice.backend,
+            });
+        }
         for (i, tok) in created.player_tokens.iter().enumerate() {
             let c = choice_for(1 + i);
             configs.push(AgentConfig {
@@ -1310,13 +1326,14 @@ impl App {
                     if let Some(g) = st.get(GameId(game_id)) {
                         let agent_cfgs: Vec<_> =
                             pool.agents.iter().map(|a| a.config.clone()).collect();
-                        crate::harness::results_log::log_game_start(
+                        crate::harness::results_log::start_record(
                             &self.run_id,
                             game_id,
                             g,
                             &agent_cfgs,
                             seed,
                             &self.cfg.st_choice_mode,
+                            self.controlled.as_ref().map(|p|serde_json::json!({"version":super::benchmark::VERSION,"table":p.table,"proposal":p,"reasoning":self.cfg.openrouter_reasoning.label()})),
                         );
                         // Catch any public events already emitted during start_game.
                         self.results_public_cursor =
@@ -1387,6 +1404,23 @@ impl App {
         let Some(gid) = self.game_id else {
             return;
         };
+        if self.controlled.is_some() && !self.results_terminal_logged {
+            if let Some(host) = &self.host_token {
+                match super::socket::engine_turn(
+                    &self.store,
+                    &self.wake,
+                    &self.action_log,
+                    host.as_str(),
+                    gid,
+                ) {
+                    Ok(Some(reason)) => super::results_log::emit(
+                        serde_json::json!({"event":"benchmark_fallback","run_id":self.run_id,"game_id":gid,"reason":reason}),
+                    ),
+                    Err(error) => self.status = error,
+                    _ => {}
+                }
+            }
+        }
         let agent_cfgs = self.agent_configs_for_results();
         let usage = self.agent_usage_for_results();
         let st = self.store.lock().unwrap();
@@ -1403,6 +1437,10 @@ impl App {
         if !self.results_terminal_logged && matches!(g.phase, Phase::Ended { .. }) {
             crate::harness::results_log::log_game_end(&self.run_id, gid, g, &agent_cfgs, &usage);
             self.results_terminal_logged = true;
+            if self.controlled.is_some() {
+                self.status =
+                    "Benchmark finished · B Rankings and next game · M Reverse teams".into();
+            }
             crate::dlog!("RESULTS game_end logged run_id={}", self.run_id);
         }
     }
