@@ -88,5 +88,15 @@ fn review_uses_public_speech_at_event_time_and_counts_each_statement_once() {
         2
     );
     assert!(report.contains("Poisoner acts before Washerwoman"));
+    let ledger = Command::new(env!("CARGO_BIN_EXE_botc-strategies"))
+        .args(["--ledger", "--tag", "evil_frames_good_over_rules_error"])
+        .output()
+        .unwrap();
+    assert!(ledger.status.success());
+    let case: serde_json::Value = serde_json::from_slice(&ledger.stdout).unwrap();
+    assert_eq!(case["model"], "claude:same");
+    assert_eq!(case["source"]["seat"], 0);
+    assert_eq!(case["statements"].as_array().unwrap().len(), 2);
+    assert_eq!(case["status"], "candidate");
     fs::remove_dir_all(root).unwrap();
 }

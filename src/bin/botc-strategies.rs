@@ -3,7 +3,7 @@
 use botc_mcp::harness::{
     balance::node_key,
     results_log,
-    strategy::{self, Statement, Tracker, TAG},
+    strategy::{self, Statement, Tracker, GOALS},
 };
 use botc_mcp::roles::Team;
 use clap::Parser;
@@ -28,9 +28,9 @@ struct Args {
     #[arg(long)]
     run: Option<String>,
     /// Show evidence only for this category.
-    #[arg(long, value_parser = [TAG])]
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(GOALS.iter().map(|g| g.0)))]
     tag: Option<String>,
-    /// Show case and statement totals for models playing evil.
+    /// Show case and statement totals by model and alignment.
     #[arg(long, conflicts_with = "jsonl")]
     summary: bool,
     /// Include the full statement and preceding public discussion.
@@ -39,14 +39,23 @@ struct Args {
     /// Emit reclassified records, including unflagged speech unless filtered by tag.
     #[arg(long)]
     jsonl: bool,
+    /// Emit one JSON object per candidate case with linked evidence.
+    #[arg(long, conflicts_with_all = ["jsonl","summary","context"])]
+    ledger: bool,
 }
+
+type CaseKey = (String, u64, u8, u8, u64);
 
 #[derive(Default)]
 struct Counts {
     statements: usize,
     seats: HashSet<(String, u64, u8)>,
     pushes: usize,
-    cases: HashSet<(String, u64, u8, u8, u64)>,
+    cases: BTreeMap<String, HashSet<CaseKey>>,
+}
+
+fn goal(tag: &str) -> &'static str {
+    GOALS.iter().find(|g| g.0 == tag).expect("known strategy").1
 }
 
 fn clean(s: &str) -> String {
@@ -101,7 +110,8 @@ fn main() -> io::Result<()> {
     let path = args.input.unwrap_or_else(|| strategy::log_path(&results));
     let file = File::open(&path)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-    let mut totals: BTreeMap<String, Counts> = BTreeMap::new();
+    let mut totals: BTreeMap<(String, &str), Counts> = BTreeMap::new();
+    let mut ledger = BTreeMap::new();
     let mut seen = HashSet::new();
     let mut recent = std::collections::VecDeque::<Statement>::new();
     for (line_no, line) in io::BufReader::new(file).lines().enumerate() {
@@ -130,23 +140,46 @@ fn main() -> io::Result<()> {
         s.flags = tracker.observe(&s, team);
         let model = node_key(&s.backend, &s.model);
         if args.model.as_ref().is_none_or(|m| m == &model) {
-            if team == Some(Team::Evil) {
-                let counts = totals.entry(model.clone()).or_default();
+            if let Some(tag) = &args.tag {
+                s.flags.retain(|f| f.tag == *tag);
+            }
+            if let Some(team) = team {
+                let side = if team == Team::Evil { "Evil" } else { "Good" };
+                let counts = totals.entry((model.clone(), side)).or_default();
                 counts.statements += 1;
                 counts.seats.insert((s.run_id.clone(), s.game_id, s.seat));
                 counts.pushes += usize::from(!s.flags.is_empty());
                 for f in &s.flags {
-                    counts.cases.insert((
+                    let key = (
                         s.run_id.clone(),
                         s.game_id,
                         s.seat,
                         f.target,
                         f.source_event,
-                    ));
+                    );
+                    counts
+                        .cases
+                        .entry(f.tag.clone())
+                        .or_default()
+                        .insert(key.clone());
+                    if args.ledger {
+                        let case = ledger.entry((key, f.tag.clone())).or_insert_with(|| serde_json::json!({
+                            "run_id":s.run_id, "game_id":s.game_id, "seat":s.seat, "team":side, "model":model,
+                            "tag":f.tag, "status":"candidate", "possible_goal":goal(&f.tag),
+                            "source":{"seat":f.target,"event_id":f.source_event,"text":f.source},
+                            "rule_check":f.rule_check,"statements":[]
+                        }));
+                        case["statements"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(serde_json::json!({
+                                "event_id":s.event_id,"phase":s.phase,"text":f.evidence
+                            }));
+                    }
                 }
             }
-            if let Some(tag) = &args.tag {
-                s.flags.retain(|f| f.tag == *tag);
+            if args.ledger {
+                continue;
             }
             if args.jsonl {
                 if args.tag.is_none() || !s.flags.is_empty() {
@@ -173,28 +206,24 @@ fn main() -> io::Result<()> {
                     println!("  #{} P{}  {}", s.event_id, s.seat, clean(&s.text));
                 }
                 for flag in &s.flags {
-                    println!(
-                        "  [{}] Evil P{} pushes suspicion onto good P{}",
-                        flag.tag, s.seat, flag.target
-                    );
-                    println!(
-                        "  #{} P{} claim   {}",
-                        flag.source_event,
-                        flag.target,
-                        clean(&flag.source)
-                    );
-                    println!(
-                        "  Rule check   {}",
-                        flag.rule_check
-                            .as_deref()
-                            .unwrap_or("Needs manual verification")
-                    );
-                    println!(
-                        "  #{} P{} pressure   {}",
-                        s.event_id,
-                        s.seat,
-                        clean(&flag.evidence)
-                    );
+                    println!("  [{}] {}", flag.tag, goal(&flag.tag));
+                    if flag.source_event != s.event_id {
+                        println!(
+                            "  #{} P{}  {}",
+                            flag.source_event,
+                            flag.target,
+                            clean(&flag.source)
+                        );
+                    }
+                    if flag.tag == strategy::TAG {
+                        println!(
+                            "  Rule check   {}",
+                            flag.rule_check
+                                .as_deref()
+                                .unwrap_or("Needs manual verification")
+                        );
+                    }
+                    println!("  #{} P{}  {}", s.event_id, s.seat, clean(&flag.evidence));
                 }
             }
         }
@@ -208,17 +237,25 @@ fn main() -> io::Result<()> {
     if unknown > 0 {
         eprintln!("Excluded {unknown} statements with missing team data from strategy counts. Check --results.");
     }
-    if !args.jsonl {
-        println!("\nCandidate cases by evil speaker · {TAG}");
-        for (model, c) in totals {
+    if args.ledger {
+        for case in ledger.values() {
+            println!("{case}");
+        }
+    } else if !args.jsonl {
+        println!("\nCandidate cases by model and alignment");
+        for ((model, side), c) in totals {
             println!(
-                "{}   Cases {}   Flagged statements {}/{}   Evil seat-games {}",
+                "{}   Cases {}   Flagged statements {}/{}   {} seat-games {}",
                 clean(&model),
-                c.cases.len(),
+                c.cases.values().map(HashSet::len).sum::<usize>(),
                 c.pushes,
                 c.statements,
+                side,
                 c.seats.len()
             );
+            for (tag, cases) in c.cases {
+                println!("  {tag}   {}", cases.len());
+            }
         }
     }
     Ok(())

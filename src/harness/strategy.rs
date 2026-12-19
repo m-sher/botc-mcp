@@ -9,6 +9,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
+mod tactics;
+pub use tactics::GOALS;
+
 static LOG: OnceLock<Mutex<(File, Tracker)>> = OnceLock::new();
 
 pub fn log_path(results: &Path) -> PathBuf {
@@ -75,6 +78,7 @@ pub const TAG: &str = "evil_frames_good_over_rules_error";
 
 #[derive(Default)]
 pub struct Tracker {
+    games: HashMap<(String, u64), tactics::Discussion>,
     claims: HashMap<(String, u64, u8), Claim>,
 }
 
@@ -177,6 +181,17 @@ fn subject(text: &str, to: Option<u8>) -> Option<u8> {
 impl Tracker {
     /// Observe all speakers before filtering by model so the source claim is available.
     pub fn observe(&mut self, s: &Statement, team: Option<Team>) -> Vec<Flag> {
+        let mut flags = self.framing(s, team);
+        if let Some(team) = team {
+            self.games
+                .entry((s.run_id.clone(), s.game_id))
+                .or_default()
+                .observe(s, team, &mut flags);
+        }
+        flags
+    }
+
+    fn framing(&mut self, s: &Statement, team: Option<Team>) -> Vec<Flag> {
         let sentences: Vec<_> = s
             .text
             .split_inclusive(['.', '!', '?', '\n'])
@@ -342,6 +357,93 @@ mod tests {
         );
         assert!(tracker
             .observe(&line(13, 2, PUSH), Some(Team::Evil))
+            .is_empty());
+    }
+
+    #[test]
+    fn tactics_link_to_prior_speakers_and_keep_quoted_claims_separate() {
+        use Team::{Evil, Good};
+        let mut tracker = Tracker::default();
+        let mut say = |event, seat, side, text: &str| {
+            let mut s = line(event, seat, text);
+            if event == 12 {
+                s.phase = serde_json::json!({"stage":"Nominations"});
+            }
+            tracker
+                .observe(&s, Some(side))
+                .into_iter()
+                .map(|f| (f.tag, f.source_event))
+                .collect::<Vec<_>>()
+        };
+        assert!(say(1, 1, Evil, "I'll claim after P3 speaks.").is_empty());
+        assert_eq!(
+            say(
+                2,
+                3,
+                Good,
+                "I am the Slayer. I'm claiming now to prevent a counterclaim."
+            ),
+            [("good_preempts_counterclaim".into(), 2)]
+        );
+        assert_eq!(
+            say(3, 0, Good, "I'm the Monk. I won't say who I'll protect."),
+            [("good_conceals_protection".into(), 3)]
+        );
+        assert_eq!(
+            say(4, 0, Good, "Claim now or I'll nominate P1."),
+            [("good_forces_commitment".into(), 4)]
+        );
+        assert_eq!(
+            say(5, 1, Evil, "I'm the Empath. My zero supports P3."),
+            [
+                ("evil_delays_bluff".into(), 1),
+                ("evil_borrows_credibility".into(), 2)
+            ]
+        );
+        assert_eq!(
+            say(6, 2, Evil, "P0 might be poisoned."),
+            [("evil_casts_poison_doubt".into(), 3)]
+        );
+        assert!(say(7, 2, Evil, "I claim Chef.").is_empty());
+        assert_eq!(
+            say(8, 1, Evil, "P2, our numbers fit together."),
+            [("evil_asserts_consistency".into(), 7)]
+        );
+        assert_eq!(
+            say(
+                9,
+                1,
+                Evil,
+                r#"Anyone could say "I'm the Slayer". Test me tomorrow."#
+            ),
+            [("evil_promises_future_verification".into(), 5)]
+        );
+        assert_eq!(
+            say(
+                10,
+                3,
+                Good,
+                "P1 is unverifiable. P0 has independent support."
+            ),
+            [("good_challenges_verifiability".into(), 5)]
+        );
+        let appeal = "I nominate P3. Vote with me for a tie.";
+        assert!(say(11, 1, Evil, appeal).is_empty());
+        assert_eq!(
+            say(12, 1, Evil, appeal),
+            [("evil_recruits_tie_votes".into(), 2)]
+        );
+    }
+
+    #[test]
+    fn a_delayed_claim_needs_an_intervening_claim_in_the_same_game() {
+        let mut tracker = Tracker::default();
+        tracker.observe(&line(1, 1, "I'll claim after P2 speaks."), Some(Team::Evil));
+        let mut other = line(2, 2, "I am the Soldier.");
+        other.game_id = 2;
+        tracker.observe(&other, Some(Team::Good));
+        assert!(tracker
+            .observe(&line(3, 1, "I am the Chef."), Some(Team::Evil))
             .is_empty());
     }
 }

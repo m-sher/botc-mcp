@@ -252,10 +252,29 @@ cargo run --quiet --bin botc-strategies -- --summary
 cargo run --quiet --bin botc-strategies -- --tag evil_frames_good_over_rules_error --context
 ```
 
-Repeated pressure by the same accuser against the same target over the
-same source statement counts as one case per game. The report also shows
-flagged statements, all statements spoken while evil, and distinct evil
-seats that spoke across the selected games. It includes unfinished games.
+### Case ledger
+
+Run `cargo run --quiet --bin botc-strategies -- --ledger` to export one
+JSON line per case. Each line includes the model, alignment, possible goal,
+source quote and evidence excerpts with event IDs. Repeated pressure
+from the same player in the same game over the same source counts once
+per category. A single statement can support several different strategies.
+The summary groups cases by model, alignment and category and counts each
+flagged statement once. Seat counts include speakers in unfinished games.
+
+For evil, the tracker also looks for delaying a bluff until others claim,
+borrowing credibility from another claim, suggesting a good player's
+information was poisoned, promising future verification, recruiting votes
+for a tie and presenting two evil players' claims as mutually consistent.
+For good, it looks for forcing a commitment, preempting a counterclaim,
+concealing a protection target and challenging a bluff by comparing how
+claims can be checked.
+
+These are English phrase matches with alignment and conversation checks.
+Review the quotes before drawing conclusions. For example, the consistency
+flag needs a separate check of whether the claims actually conflict.
+Even a contradiction could be an honest reasoning error. A tie appeal
+records an attempt regardless of the vote outcome.
 
 The TUI stores each accepted public player statement in a local file
 beside the results log, appending `.strategies.jsonl` to its path. Flags can
