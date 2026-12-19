@@ -10,6 +10,7 @@
 pub mod action_log;
 pub mod agents;
 pub mod balance;
+pub mod benchmark;
 pub mod debug_log;
 pub mod ollama;
 pub mod openrouter;

@@ -1,12 +1,12 @@
 //! Enumerations and static tables for the Trouble Brewing pool.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Team {
     Good,
     Evil,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum CharacterType {
     Townsfolk,
     Outsider,
@@ -14,7 +14,7 @@ pub enum CharacterType {
     Demon,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Character {
     // Townsfolk
     Washerwoman,
