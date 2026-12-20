@@ -25,3 +25,5 @@ leaderboard/aliases.json.tmp
 
 __pycache__/
 *.trajectories/
+
+/.sft/
