@@ -24,3 +24,4 @@ leaderboard/aliases.json.tmp
 *.strategies.jsonl
 
 __pycache__/
+*.trajectories/

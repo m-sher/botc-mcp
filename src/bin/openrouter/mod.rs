@@ -6,6 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use botc_mcp::harness::{openrouter, proxy_acl, socket::SocketClient};
+#[cfg(test)]
 use botc_mcp::mcp_server;
 use serde_json::{json, Value};
 
@@ -50,30 +51,67 @@ pub(super) fn run(
     let game_id = args.game_id.ok_or("missing game id")?;
     let mut probe =
         SocketClient::connect(&args.socket).map_err(|_| "Cannot connect turn watcher")?;
+    let trace = std::env::var_os("BOTC_TRAJECTORY_STREAM").is_some();
     let mut complete = |wake: &Value, messages: &[Value], out: &mut dyn Write| {
         let wake_id = wake["wake_id"].as_str().ok_or("missing wake id")?;
-        let Some(api_key) = api_key.as_deref() else {
-            return botc_mcp::harness::ollama::chat(
-                model,
-                wake,
-                messages,
-                &mut |kind, text| emit(out, json!({"type":kind, "text":text})),
-                || probe.wake_current(token, game_id, wake_id),
-            );
+        let id = uuid::Uuid::new_v4().to_string();
+        if trace {
+            let body = if api_key.is_some() {
+                openrouter::request_body(model, messages, args.openrouter_reasoning)
+            } else {
+                botc_mcp::harness::ollama::request_body(model, wake, messages)
+            };
+            probe.trace_chat(
+                token,
+                game_id,
+                wake_id,
+                json!({"event":"chat_request","id":id,"request":body}),
+            )?;
+        }
+        let mut reasoning = String::new();
+        let mut partial = String::new();
+        let mut delta = |kind: &str, text: &str| {
+            if trace {
+                match kind {
+                    "thought" => reasoning.push_str(text),
+                    "delta" => partial.push_str(text),
+                    _ => {}
+                }
+            }
+            emit(out, json!({"type":kind,"text":text}))
         };
-        openrouter::chat(
-            model,
-            api_key,
-            messages,
-            args.openrouter_reasoning,
-            &mut |kind, text| emit(out, json!({"type":kind, "text":text})),
-            || probe.wake_current(token, game_id, wake_id),
-        )
-        .map_err(|error| {
-            error
-                .replace(api_key, "[redacted]")
-                .replace(token, "[redacted]")
-        })
+        let current = || probe.wake_current(token, game_id, wake_id);
+        let result = match api_key.as_deref() {
+            None => botc_mcp::harness::ollama::chat(model, wake, messages, &mut delta, current),
+            Some(key) => openrouter::chat(
+                model,
+                key,
+                messages,
+                args.openrouter_reasoning,
+                &mut delta,
+                current,
+            )
+            .map_err(|error| {
+                error
+                    .replace(key, "[redacted]")
+                    .replace(token, "[redacted]")
+            }),
+        };
+        if trace {
+            let response = match &result {
+                Ok(v) => {
+                    json!({"content":v["choices"][0]["message"]["content"],"model":v["model"],"usage":v["usage"]})
+                }
+                Err(e) => json!({"error":e,"partial":partial}),
+            };
+            probe.trace_chat(
+                token,
+                game_id,
+                wake_id,
+                json!({"event":"chat_response","id":id,"response":response,"reasoning":reasoning}),
+            )?;
+        }
+        result
     };
     game_loop(is_host, kickoff, &mut call, &mut complete, output)
 }
@@ -118,12 +156,9 @@ fn unwrap_result(response: Value) -> Result<Value, String> {
 }
 
 fn tool_descriptors(is_host: bool) -> Vec<Value> {
-    mcp_server::list_tool_descriptors()
+    proxy_acl::tool_descriptors(is_host)
         .into_iter()
-        .filter(|tool| {
-            let name = tool["name"].as_str().unwrap_or_default();
-            name != "await_turn" && proxy_acl::tool_allowed(name, is_host)
-        })
+        .filter(|tool| tool["name"] != "await_turn")
         .map(|mut tool| {
             let schema = &mut tool["inputSchema"];
             if let Some(properties) = schema["properties"].as_object_mut() {

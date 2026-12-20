@@ -139,10 +139,10 @@ Providers vary in which controls they honor. A wake may take several completions
 The budget applies to each one separately. During a game, `t` toggles automatic agent recovery.
 
 Press **`h`** to see the selected agent's reasoning or summary if supplied.
-To save completed responses' reasoning for review, set `BOTC_REASONING_DIR` to an existing
+For a separate OpenRouter reasoning file, set `BOTC_REASONING_DIR` to an existing
 private directory before launch. The TUI creates one owner-only `<run-id>-<game-id>.jsonl`
 file there. These files can reveal hidden roles. Keep them private and outside the repository.
-By default the TUI keeps reasoning text in memory only.
+The [private trajectories](#private-trajectories) also include available reasoning by default.
 
 The proxy waits locally for a turn. On a wake it sends the prompt, recent interaction history
 and that seat's authorized game information to the [Chat Completions API](https://openrouter.ai/docs/api/reference/overview).
@@ -447,6 +447,45 @@ with a model key from the summary, or `--jsonl` to export individual
 records. `--context` adds the full statement and up to three preceding
 statements. The report includes the source quote even if it came earlier.
 
+## Private trajectories
+
+Every new TUI game, including each benchmark rematch, writes to
+`botc-results.jsonl.trajectories/<run_id>/`. Press `?` for the path.
+A custom `BOTC_RESULTS_LOG` moves the directory alongside that file.
+Set `BOTC_TRAJECTORIES=0` to disable capture before launch. This leaves
+the results, strategy and optional `BOTC_REASONING_DIR` logs independent.
+
+**Keep the directory private.** The harness creates each run directory with
+mode `0700` and files with `0600`. It strips credential fields and redacts known
+game tokens and provider keys. Free text may contain sensitive information.
+Inspect it before sharing. Files survive agent cleanup and can grow quickly
+because each request repeats context. There is no automatic pruning.
+
+| File | Contents |
+| --- | --- |
+| `P0.jsonl`, `P1.jsonl`, etc. | That seat's launch prompts, model turns, tool calls and results, including wakes, private guesses and votes |
+| `Host.jsonl` | Storyteller exchanges or built-in host actions |
+| `game.jsonl` | Public events, seed, actual roles, results records, usage and outcome or abort |
+
+Each JSON line has `v`, `run_id`, `game_id`, `actor`, `event`, `ts_unix_ms`
+and a run-wide `seq` in recording order. Public and private inbox events are
+collected on TUI polls. An `inbox` record means a message was available.
+Use the actual tool result or chat request to establish what a player saw.
+
+For OpenRouter and Ollama, pair `chat_request` with `chat_response` by `id`
+within the seat. Each pair includes the wake ID. Use `request.messages` for
+the input and `response.content` for the assistant action. The request includes
+generation settings. Returned reasoning is separate from the action. Failed
+calls can have partial text and errors. Check the corresponding `tool` record
+for acceptance before training. Claude Code and Grok expose CLI streams.
+Their `cli_stream` records capture available output alongside the launch prompt
+and socket exchanges. Internal CLI context and hidden reasoning are unavailable.
+
+For training, keep host data and game outcomes separate from player inputs.
+Join labels by run and seat, split datasets by run, and check for `game_end`.
+Treat aborts, unmatched requests, stream or shutdown timeouts and write
+failures as incomplete data. Recording starts with new games only.
+
 ## Results log (ranking corpus)
 
 The TUI appends game records to `botc-results.jsonl` at the repository root.
@@ -542,8 +581,9 @@ action to avoid another model response. Revisions never substitute for a
 full morning submission.
 
 Each player receives only their own current guesses on later wakes, including
-retries and reconnects. Players get no feedback about accuracy. The harness
-keeps these records in memory until the TUI closes. They stay out of public
+retries and reconnects. Players get no feedback about accuracy. The TUI holds
+guesses in memory during play. [Private trajectories](#private-trajectories)
+save submissions and revisions by default. Guesses stay out of public
 chat, the Storyteller's prompts, Calls payloads and the results log. As with
 other private information, agent streams and reasoning may contain guesses.
 

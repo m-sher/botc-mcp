@@ -879,8 +879,20 @@ impl AgentPool {
     /// Kill all agent children and remove workdirs containing tokens.
     pub fn stop_all(&mut self) {
         for agent in &mut self.agents {
-            *agent.running.lock().unwrap() = false;
             agent.child.take_and_kill();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while self.agents.iter().any(|a| *a.running.lock().unwrap())
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        for agent in &self.agents {
+            if *agent.running.lock().unwrap() {
+                if let Some(lane) = super::trajectory::actor(&agent.config.token) {
+                    lane.event(serde_json::json!({"event":"shutdown_timeout"}));
+                }
+            }
         }
         // Best-effort secret cleanup.
         if self.cfg.work_root.exists() {
@@ -1458,9 +1470,28 @@ fn spawn_tick(
     } else {
         claude_auth::clear_oauth(&mut cmd);
     }
+    let lane = super::trajectory::actor(&agent.config.token);
+    cmd.env_remove("BOTC_TRAJECTORY_STREAM");
+    if let Some(lane) = &lane {
+        let chat = matches!(backend, Backend::OpenRouter | Backend::Ollama);
+        if chat {
+            cmd.env("BOTC_TRAJECTORY_STREAM", "1");
+        }
+        lane.event(serde_json::json!({
+            "event":"session_start", "session_id":session_id,
+            "resume":session_started && !chat, "backend":backend.as_str(),
+            "model":agent.config.model, "capture":if chat{"messages"}else{"cli_stream"},
+            "prompt":prompt,
+            "tools":(!chat).then(||super::proxy_acl::tool_descriptors(agent.config.role==AgentRole::Host)),
+            "reasoning":(backend==Backend::OpenRouter).then(||cfg.openrouter_reasoning.label())
+        }));
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            if let Some(lane) = &lane {
+                lane.event(serde_json::json!({"event":"spawn_error","error":e.to_string()}));
+            }
             let mut g = agent.log.lock().unwrap();
             push_full_line(
                 &mut g,
@@ -1492,6 +1523,9 @@ fn spawn_tick(
     *running_flag.lock().unwrap() = true;
 
     let stdout_reader = child.stdout.take().map(|stdout| {
+        let lane = lane
+            .clone()
+            .filter(|_| matches!(backend, Backend::Grok | Backend::Claude));
         let log = Arc::clone(&log);
         let usage_slot = Arc::clone(&usage_slot);
         let established = Arc::clone(&session_established);
@@ -1500,6 +1534,9 @@ fn spawn_tick(
             let reader = std::io::BufReader::new(stdout);
             let mut thoughts = String::new();
             for line in reader.lines().map_while(Result::ok) {
+                if let Some(lane) = &lane {
+                    lane.stream(backend, &line);
+                }
                 if establishes_session_for(backend, &line) {
                     established.store(true, Ordering::SeqCst);
                 }
@@ -1601,18 +1638,22 @@ fn spawn_tick(
     let session_id_for_ctx = Arc::clone(&session_id_slot);
     thread::spawn(move || {
         let status = child_slot_w.wait_exit();
-        // Record the final completion's usage before allowing a chat runner reconnect.
-        if matches!(backend, Backend::OpenRouter | Backend::Ollama) {
-            if let Some(reader) = stdout_reader {
+        if let Some(reader) = stdout_reader {
+            // CLI descendants may inherit stdout and keep the pipe open after exit.
+            for _ in 0..50 {
+                if reader.is_finished() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            if reader.is_finished() {
                 let _ = reader.join();
+            } else if let Some(lane) = &lane {
+                lane.event(serde_json::json!({"event":"stream_timeout"}));
             }
         }
-        // stdout reader may still be finishing; give it a brief moment.
-        for _ in 0..10 {
-            if session_established.load(Ordering::SeqCst) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
+        if let Some(lane) = lane {
+            lane.event(serde_json::json!({"event":"session_end","session_id":session_id,"exit_code":status.and_then(|s|s.code())}));
         }
         // Context window: grok reads signals.json after exit (file is final); claude
         // already set context in-stream from result.modelUsage.

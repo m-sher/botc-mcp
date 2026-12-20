@@ -35,6 +35,13 @@ pub fn tool_allowed(name: &str, is_host: bool) -> bool {
     true
 }
 
+pub fn tool_descriptors(is_host: bool) -> Vec<serde_json::Value> {
+    crate::mcp_server::list_tool_descriptors()
+        .into_iter()
+        .filter(|tool| tool_allowed(tool["name"].as_str().unwrap_or_default(), is_host))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

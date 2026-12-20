@@ -98,6 +98,14 @@ fn output_format(wake: &Value) -> Value {
     })
 }
 
+pub fn request_body(model: &str, wake: &Value, messages: &[Value]) -> Value {
+    json!({
+        "model":model,"messages":messages,"stream":true,"think":false,"format":output_format(wake),
+        "keep_alive":"30s",
+        "options":{"num_ctx":24576, "num_batch":128, "num_predict":512}
+    })
+}
+
 pub fn chat(
     model: &str,
     wake: &Value,
@@ -110,11 +118,7 @@ pub fn chat(
     let result = while_current(&agent, is_current, || {
         let mut response = agent
             .post(format!("{API}/chat"))
-            .send_json(json!({
-                "model":model,"messages":messages,"stream":true,"think":false,"format":output_format(wake),
-                "keep_alive":"30s",
-                "options":{"num_ctx":24576, "num_batch":128, "num_predict":512}
-            }))
+            .send_json(request_body(model, wake, messages))
             .map_err(|e| match e {
                 ureq::Error::StatusCode(code) => format!(
                     "Ollama chat failed (HTTP {code}). Check the model and available memory."

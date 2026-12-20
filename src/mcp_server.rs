@@ -1297,7 +1297,7 @@ fn choice_schema_json(s: &ChoiceSchema) -> Value {
     }
 }
 
-fn public_event_json(e: &PublicEvent) -> Value {
+pub(crate) fn public_event_json(e: &PublicEvent) -> Value {
     match e {
         PublicEvent::Chat {
             seat,
@@ -1346,7 +1346,7 @@ fn public_event_json(e: &PublicEvent) -> Value {
     }
 }
 
-fn private_message_json(m: &PrivateMessage) -> Value {
+pub(crate) fn private_message_json(m: &PrivateMessage) -> Value {
     match m {
         PrivateMessage::YouAre {
             character_label,

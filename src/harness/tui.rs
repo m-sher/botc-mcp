@@ -217,6 +217,7 @@ struct App {
     feed_filter: FeedFilter,
     /// A fresh run ID keeps rematches separate in the results log.
     run_id: String,
+    trajectory: Option<Arc<super::trajectory::Run>>,
     /// Public-log cursor already drained into the ranking results log.
     results_public_cursor: u64,
     /// True after `game_end` or `game_abort` has been written for the current game.
@@ -331,6 +332,7 @@ impl App {
             started_at: None,
             feed_scroll: 0,
             feed_filter: FeedFilter::All,
+            trajectory: None,
             run_id: uuid::Uuid::new_v4().to_string(),
             results_public_cursor: 0,
             results_terminal_logged: false,
@@ -1326,6 +1328,21 @@ impl App {
 
         match AgentPool::prepare(&self.cfg, configs) {
             Ok(mut pool) => {
+                let agent_cfgs: Vec<_> = pool.agents.iter().map(|a| a.config.clone()).collect();
+                self.trajectory = match super::trajectory::start(
+                    &self.run_id,
+                    game_id,
+                    created.host_token.as_str(),
+                    &agent_cfgs,
+                ) {
+                    Ok(run) => run,
+                    Err(e) => {
+                        pool.stop_all();
+                        self.abort_partial_launch();
+                        self.status = format!("Cannot create private trajectories: {e}");
+                        return;
+                    }
+                };
                 self.game_id = Some(game_id);
                 self.wake.set_game_id(game_id);
                 self.host_token = Some(created.host_token);
@@ -1333,8 +1350,6 @@ impl App {
                 {
                     let st = self.store.lock().unwrap();
                     if let Some(g) = st.get(GameId(game_id)) {
-                        let agent_cfgs: Vec<_> =
-                            pool.agents.iter().map(|a| a.config.clone()).collect();
                         crate::harness::results_log::start_record(
                             &self.run_id,
                             game_id,

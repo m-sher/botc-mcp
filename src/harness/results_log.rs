@@ -162,7 +162,7 @@ pub fn enabled() -> bool {
         .unwrap_or(false)
 }
 
-fn now_unix_ms() -> u64 {
+pub(super) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -175,6 +175,12 @@ pub fn emit(mut record: Value) {
         obj.entry("v").or_insert_with(|| json!(SCHEMA_VERSION));
         obj.entry("ts_unix_ms")
             .or_insert_with(|| json!(now_unix_ms()));
+    }
+    if let Some(run) = record["run_id"]
+        .as_str()
+        .and_then(super::trajectory::for_run)
+    {
+        run.write("game", record.clone());
     }
     let Some(m) = FILE.get() else {
         return;
@@ -480,9 +486,23 @@ pub fn drain_public_events(
     agents: &[AgentConfig],
     cursor: u64,
 ) -> u64 {
+    let trajectory = super::trajectory::for_run(run_id);
+    if let Some(run) = &trajectory {
+        let mut cursor = run.inbox_cursor.lock().unwrap();
+        let since = *cursor;
+        for seat in &game.seats {
+            for (id, msg) in game.private_inboxes.since(seat.id, since) {
+                run.write(&format!("P{}",seat.id.0),json!({"event":"inbox","id":id,"data":crate::mcp_server::private_message_json(msg)}));
+                *cursor = (*cursor).max(id);
+            }
+        }
+    }
     let events = game.public_log.since(cursor);
     let mut last = cursor;
     for (id, ev) in events {
+        if let Some(run) = &trajectory {
+            run.write("game",json!({"event":"public","id":id,"phase":event_phase_fields(game,id),"data":crate::mcp_server::public_event_json(ev)}));
+        }
         last = id;
         match ev {
             PublicEvent::Chat { seat, text, to, .. } => {

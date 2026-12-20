@@ -143,13 +143,7 @@ fn handle_line(
         "notifications/initialized" | "initialized" => Ok(Value::Null),
         "ping" => Ok(json!({})),
         "tools/list" => {
-            let tools: Vec<Value> = mcp_server::list_tool_descriptors()
-                .into_iter()
-                .filter(|t| {
-                    let name = t.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                    proxy_acl::tool_allowed(name, is_host)
-                })
-                .collect();
+            let tools = proxy_acl::tool_descriptors(is_host);
             Ok(json!({ "tools": tools }))
         }
         "tools/call" => {

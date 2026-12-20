@@ -223,6 +223,24 @@ fn dispatch(
             result: Some(json!({"pong": true})),
             error: None,
         },
+        "trajectory" => {
+            let accepted = (|| {
+                let token = mcp_server::credential(&req.arguments).ok()??;
+                let lane = super::trajectory::actor(token)?;
+                Some(lane.chat(
+                    req.arguments["game_id"].as_u64()?,
+                    req.expected_wake.as_deref()?,
+                    req.arguments["record"].clone(),
+                ))
+            })()
+            .unwrap_or(false);
+            RpcResponse {
+                id: req.id,
+                ok: accepted,
+                result: Some(json!(accepted)),
+                error: (!accepted).then(|| "trajectory rejected".into()),
+            }
+        }
         "wake_current" => {
             let current = (|| {
                 let expected = req.expected_wake.as_deref()?;
@@ -256,6 +274,12 @@ fn dispatch(
                 }
             };
             let token = mcp_server::credential(&req.arguments);
+            let lane = token
+                .as_ref()
+                .ok()
+                .copied()
+                .flatten()
+                .and_then(super::trajectory::actor);
             let outcome = match &token {
                 Err(e) => Err(e.clone()),
                 Ok(_) if name == "await_turn" => invoke_await_turn(store, wake, &req.arguments),
@@ -275,6 +299,9 @@ fn dispatch(
                 Ok(v) => (true, None, Some(v.to_string())),
                 Err(e) => (false, Some(e.clone()), None),
             };
+            if let Some(lane) = lane {
+                lane.event(json!({"event":"tool","id":req.id,"wake_id":req.expected_wake,"name":name,"arguments":req.arguments,"ok":ok,"result":outcome.as_ref().ok(),"error":err}));
+            }
             action_log.record_rpc(
                 token.ok().flatten(),
                 name,
@@ -327,7 +354,11 @@ pub fn engine_turn(
         &args,
         Some(token),
         task["wake_id"].as_str(),
-    )?;
+    );
+    if let Some(lane) = super::trajectory::actor(token) {
+        lane.event(json!({"event":"engine_tool","task":task,"name":name,"arguments":args,"result":result.as_ref().ok(),"error":result.as_ref().err()}));
+    }
+    let result = result?;
     if mcp_result_is_error(&result) {
         return Err(mcp_error_message(&result));
     }
@@ -499,6 +530,22 @@ impl SocketClient {
             Some(wake_id.into()),
         )
         .map(|v| v == true)
+    }
+
+    pub fn trace_chat(
+        &mut self,
+        token: &str,
+        game_id: u64,
+        wake_id: &str,
+        record: Value,
+    ) -> Result<(), String> {
+        self.request(
+            "trajectory",
+            None,
+            json!({"token":token,"game_id":game_id,"record":record}),
+            Some(wake_id.into()),
+        )
+        .map(|_| ())
     }
 
     pub fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value, String> {

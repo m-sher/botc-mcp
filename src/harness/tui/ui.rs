@@ -419,7 +419,14 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             button(f, app, &mut footer, "r Retry seat", key('r'), false);
         }
     }
-    if !app.status.is_empty() {
+    if app.trajectory.as_ref().is_some_and(|run| run.failed()) {
+        text(
+            f,
+            status,
+            " Trajectory recording failed. This run is incomplete.",
+            GOLD,
+        );
+    } else if !app.status.is_empty() {
         text(f, status, format!(" {}", app.status), GOLD);
     } else if !setup && app.view == View::Stream {
         text(
@@ -514,6 +521,13 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         Line::raw(format!(
             "Results    {}",
             crate::harness::results_log::log_path().display()
+        )),
+        Line::raw(format!(
+            "Private trajectories    {}",
+            crate::harness::trajectory::root().map_or_else(
+                || "off".into(),
+                |p| p.join(&app.run_id).display().to_string()
+            )
         )),
         Line::raw(app.discovery_note.as_str()),
     ]);

@@ -161,6 +161,10 @@ impl Reasoning {
 
 pub type OnDelta<'a> = dyn FnMut(&str, &str) -> Result<(), String> + 'a;
 
+pub fn request_body(model: &str, messages: &[Value], reasoning: Reasoning) -> Value {
+    json!({"model": model, "messages": messages, "stream": true, "reasoning": reasoning.parameters()})
+}
+
 pub fn chat(
     model: &str,
     api_key: &str,
@@ -230,7 +234,7 @@ fn complete(
         agent
             .post(format!("{base}/chat/completions"))
             .header("Authorization", format!("Bearer {}", api_key.trim()))
-            .send_json(json!({"model": model, "messages": messages, "stream": true, "reasoning": reasoning.parameters()})),
+            .send_json(request_body(model, messages, reasoning)),
     )?;
     if res
         .headers()
