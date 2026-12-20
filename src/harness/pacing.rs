@@ -62,20 +62,22 @@ fn acquire(
         .truncate(false)
         .write(true)
         .open(path)
-        .map_err(|e| format!("Cannot open Ollama pacing lock: {e}"))?;
+        .map_err(|e| format!("Cannot open local GPU pacing lock: {e}"))?;
     loop {
         check(current)?;
         match file.try_lock() {
             Ok(()) => break,
             Err(TryLockError::WouldBlock) => std::thread::sleep(POLL),
-            Err(TryLockError::Error(e)) => return Err(format!("Cannot lock Ollama requests: {e}")),
+            Err(TryLockError::Error(e)) => {
+                return Err(format!("Cannot lock local GPU requests: {e}"))
+            }
         }
     }
     // The lock file's mtime marks the earliest start for the next request.
     let deadline = file
         .metadata()
         .and_then(|m| m.modified())
-        .map_err(|e| format!("Cannot read Ollama cooldown: {e}"))?;
+        .map_err(|e| format!("Cannot read local GPU cooldown: {e}"))?;
     let remaining = deadline
         .duration_since(SystemTime::now())
         .unwrap_or_default();
@@ -86,7 +88,7 @@ fn acquire(
 fn wait_for_cooling(
     mut read: impl FnMut() -> Option<u32>,
     mut pause: impl FnMut() -> Result<(), String>,
-    on_delta: &mut super::OnDelta<'_>,
+    on_delta: &mut super::openrouter::OnDelta<'_>,
 ) -> Result<(), String> {
     if read().is_some_and(|c| c >= 70) {
         on_delta(
@@ -111,13 +113,13 @@ pub(super) struct Slot {
 impl Slot {
     pub(super) fn reserve(
         current: &mut impl FnMut() -> Result<bool, String>,
-        on_delta: &mut super::OnDelta<'_>,
+        on_delta: &mut super::openrouter::OnDelta<'_>,
     ) -> Result<Self, String> {
         let cache = std::env::home_dir()
-            .ok_or("Missing home directory for Ollama pacing")?
+            .ok_or("Missing home directory for local GPU pacing")?
             .join(".cache/botc-mcp");
         std::fs::create_dir_all(&cache)
-            .map_err(|e| format!("Cannot create Ollama pacing directory: {e}"))?;
+            .map_err(|e| format!("Cannot create local GPU pacing directory: {e}"))?;
         on_delta("status", "Waiting for local GPU slot and cooldown")?;
         let file = acquire(&cache.join("ollama.lock"), current)?;
         wait_for_cooling(
@@ -135,7 +137,7 @@ impl Slot {
     pub(super) fn finish(self) -> Result<(), String> {
         self.file
             .set_modified(SystemTime::now() + cooldown(self.start.elapsed()))
-            .map_err(|e| format!("Cannot save Ollama cooldown: {e}"))
+            .map_err(|e| format!("Cannot save local GPU cooldown: {e}"))
     }
 }
 

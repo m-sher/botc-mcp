@@ -9,7 +9,12 @@ impl SeatChoice {
         crate::harness::balance::node_key(self.backend.as_str(), &self.model)
     }
     fn from_key(key: &str) -> Self {
-        for backend in [Backend::OpenRouter, Backend::Claude, Backend::Ollama] {
+        for backend in [
+            Backend::OpenRouter,
+            Backend::Claude,
+            Backend::Ollama,
+            Backend::Nemotron,
+        ] {
             if let Some(model) = key
                 .strip_prefix(backend.as_str())
                 .and_then(|s| s.strip_prefix(':'))
@@ -117,6 +122,7 @@ impl Panel {
                 .strip_prefix("openrouter:")
                 .and_then(|s| s.split_once('/').map(|(_, m)| m))
                 .or_else(|| key.strip_prefix("claude:"))
+                .or_else(|| key.strip_prefix("nemotron:"))
                 .unwrap_or(key);
             let rated = r["unrated"] != true;
             let score = if rated {
@@ -345,6 +351,7 @@ impl App {
             Backend::Claude,
             Backend::OpenRouter,
             Backend::Ollama,
+            Backend::Nemotron,
             Backend::Grok,
         ] {
             for m in self.cfg.models_for(backend) {
@@ -580,6 +587,25 @@ impl App {
             }
             KeyCode::Enter if b.page == Page::Preview => self.launch_benchmark(),
             _ if b.page == Page::Pool => match key {
+                KeyCode::Char('n') => {
+                    if self.cfg.nemotron_models.len() != 2 {
+                        b.note = "Install the local base model and pilot adapter. See docs/sft.md."
+                            .into();
+                        return;
+                    }
+                    b.cfg.models = self
+                        .cfg
+                        .nemotron_models
+                        .iter()
+                        .map(|id| crate::harness::balance::node_key("nemotron", id))
+                        .collect();
+                    b.cfg.anchor = None;
+                    b.cfg.allow_subset = false;
+                    b.filter.clear();
+                    b.selected_only = true;
+                    b.row = 0;
+                    b.note = "Local base vs pilot · N sizes · R review".into();
+                }
                 KeyCode::Char('I' | 'i') => b.cfg.allow_subset = !b.cfg.allow_subset,
                 KeyCode::Tab => {
                     b.selected_only = !b.selected_only;
@@ -978,6 +1004,9 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         match b.page {
             Page::Pool => {
                 controls.push(("R Review game", KeyCode::Char('R')));
+                if app.cfg.nemotron_models.len() == 2 {
+                    controls.push(("n Base vs pilot", KeyCode::Char('n')));
+                }
                 controls.push(("+ OpenRouter", KeyCode::Char('+')));
                 controls.push((
                     if b.selected_only {
@@ -1134,6 +1163,39 @@ mod tests {
         assert!(!app.bench.autoplay && app.bench.note.contains("aborted"));
     }
 
+    #[test]
+    fn local_pair_has_distinct_rating_keys_and_skips_provider_costs() {
+        let cfg = HarnessConfig {
+            nemotron_models: vec!["base-4b".into(), "pilot-4b-12345678".into()],
+            ..Default::default()
+        };
+        let mut app = App::from_config(cfg, Backend::Grok, String::new());
+        app.bench.visible = true;
+        app.bench.cfg.models = vec!["other".into()];
+        app.bench.cfg.anchor = Some("anchor".into());
+        app.on_key(KeyCode::Char('n'));
+        assert_eq!(
+            app.bench.cfg.models,
+            ["nemotron:base-4b", "nemotron:pilot-4b-12345678"]
+        );
+        assert_eq!(app.bench_models(), app.bench.cfg.models);
+        for key in &app.bench.cfg.models {
+            let seat = SeatChoice::from_key(key);
+            assert_eq!(seat.backend, Backend::Nemotron);
+            assert_eq!(&seat.key(), key);
+        }
+        let history = bm::History::default();
+        let eval = history.evaluate(&app.bench.cfg).unwrap();
+        let choices = eval.recommend(None, None, || false).unwrap();
+        assert_eq!(choices[0].requests, [0, 0]);
+        assert_eq!(choices[0].dollars, Some([0., 0.]));
+        assert!(app
+            .bench
+            .cfg
+            .models
+            .iter()
+            .all(|key| choices[0].table.iter().any(|s| s.model == *key)));
+    }
     #[test]
     fn selection_budgets_and_custom_ids() {
         let mut p = Panel::default();

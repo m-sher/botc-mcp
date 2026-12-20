@@ -84,7 +84,7 @@ fn play(engine: bool) {
             let mut nominated = false;
             let mut opened = false;
             let mut revised = false;
-            let mut complete = |wake: &Value, messages: &[Value], out: &mut dyn Write| {
+            let mut complete = |wake: &Value, _: &Value, messages: &[Value], out: &mut dyn Write| {
         let wake_id = wake["wake_id"].as_str().ok_or("missing wake id")?;
                 assert!(probe.wake_current(token.as_str(), id.0, wake_id).unwrap());
                 assert!(!probe.wake_current("invalid", id.0, wake_id).unwrap());

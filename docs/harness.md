@@ -7,7 +7,7 @@ It:
 1. Creates one shared in-process game (Storyteller authority).
 2. Exposes that game over a **Unix-socket tool RPC**.
 3. Runs one agent per player. Standard games use a host agent. [Benchmark mode](#benchmark-mode) uses the engine as host.
-4. Routes each Grok, Claude Code, OpenRouter or Ollama agent's tools through its own token-bound `botc-agent-mcp` process.
+4. Routes each agent's tools through its own token-bound `botc-agent-mcp` process.
 5. Opens the live Table with a public conversation, vote tracker and operator Grimoire. The Board, Calls, Agent and Split tabs provide more detail.
 
 ```
@@ -205,6 +205,10 @@ and [OAuth environment variables](https://code.claude.com/docs/en/env-vars).
 OpenRouter supports its catalog and exact IDs. Each agent keeps its selection across reconnects.
 
 ### Benchmark mode
+
+For the [local Nemotron comparison](sft.md#compare-the-adapter-with-the-base-model),
+press `B` then lowercase `n` in setup to select just the base model and pilot.
+Press `R` to review and Enter to start. The pair requires no API key.
 
 Benchmark games use the engine as Storyteller. Select at least two models
 to rank. An optional anchor is eligible for seats and excluded from the
@@ -493,7 +497,7 @@ and a run-wide `seq` in recording order. Public and private inbox events are
 collected on TUI polls. An `inbox` record means a message was available.
 Use the actual tool result or chat request to establish what a player saw.
 
-For OpenRouter and Ollama, pair `chat_request` with `chat_response` by `id`
+For OpenRouter, Ollama and local Nemotron, pair `chat_request` with `chat_response` by `id`
 within the seat. Each pair includes the wake ID. Use `request.messages` for
 the input and `response.content` for the assistant action. The request includes
 generation settings. Returned reasoning is separate from the action. Failed
@@ -554,7 +558,7 @@ with no `RPC Host …` between them means the host agent isn't calling any tools
 
 Each agent gets `/tmp/botc-harness-<uuid>/{host,seat0,…}/`:
 
-- Grok uses `.grok/config.toml` and Claude Code uses `.mcp.json`. OpenRouter and Ollama run directly in the proxy.
+- Grok uses `.grok/config.toml` and Claude Code uses `.mcp.json`. OpenRouter and Ollama run directly in the proxy. Nemotron proxies share a private worker socket.
 - `agent.token` contains the local seat or host credential. The harness creates it with owner-only permissions.
 - `prompt.txt` contains the latest kickoff or reconnect prompt.
 

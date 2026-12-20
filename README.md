@@ -56,7 +56,9 @@ The TUI saves [private trajectories](docs/harness.md#private-trajectories) by de
 These include hidden roles, private guesses and available reasoning. Set
 `BOTC_TRAJECTORIES=0` before launch to disable them.
 
-See [local action fine-tuning](docs/sft.md) for the private dataset exporter and Nemotron LoRA pilot.
+For the [local Nemotron LoRA pilot](docs/sft.md#compare-the-adapter-with-the-base-model),
+press `B` then `n` to select the installed base and adapter in Benchmark mode.
+The [training guide](docs/sft.md) covers setup and private dataset export.
 
 Press `?` in the [TUI](docs/harness.md#monitor-screen) for shortcuts and log locations.
 Start on **Table** to follow conversation and voting. Click a seat to inspect the agent,

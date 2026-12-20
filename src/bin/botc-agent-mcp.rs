@@ -33,6 +33,8 @@ struct Args {
     /// Use a locally installed model on the loopback Ollama server.
     #[arg(long, requires = "game_id", conflicts_with = "openrouter_model")]
     ollama_model: Option<String>,
+    #[arg(long, requires="game_id", conflicts_with_all=["openrouter_model","ollama_model"])]
+    nemotron_model: Option<String>,
     #[arg(long, value_enum, default_value = "auto")]
     openrouter_reasoning: botc_mcp::harness::openrouter::Reasoning,
 }
@@ -63,6 +65,7 @@ fn main() {
         .openrouter_model
         .as_ref()
         .or(args.ollama_model.as_ref())
+        .or(args.nemotron_model.as_ref())
     {
         let mut kickoff = String::new();
         let result = stdin

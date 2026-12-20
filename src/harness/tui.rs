@@ -251,6 +251,7 @@ impl App {
         if !cfg.openrouter_models.contains(&cfg.openrouter_model) {
             cfg.openrouter_models.push(cfg.openrouter_model.clone());
         }
+        cfg.nemotron_models = super::nemotron::catalog();
         cfg.ollama_models = super::ollama::list_models().unwrap_or_default();
         let initial_backend = if let Some(model) = std::env::var("BOTC_OLLAMA_MODEL")
             .ok()
@@ -426,6 +427,7 @@ impl App {
                 }
                 Backend::OpenRouter => openrouter_key_present(),
                 Backend::Ollama => true,
+                Backend::Nemotron => false,
             };
             if !available {
                 continue;
@@ -1476,6 +1478,10 @@ impl App {
         if !self.results_terminal_logged && matches!(g.phase, Phase::Ended { .. }) {
             crate::harness::results_log::log_game_end(&self.run_id, gid, g, &agent_cfgs, &usage);
             self.results_terminal_logged = true;
+            drop(st);
+            if let Some(pool) = &mut self.agents {
+                pool.release_inference();
+            }
             self.status = if self.benchmark_finished() {
                 "Benchmark finished · Review the next lineup or reverse teams for a rematch.".into()
             } else {

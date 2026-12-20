@@ -32,6 +32,7 @@ pub enum Backend {
     Claude,
     OpenRouter,
     Ollama,
+    Nemotron,
 }
 
 impl Backend {
@@ -42,6 +43,7 @@ impl Backend {
             Backend::Claude => "claude",
             Backend::OpenRouter => "openrouter",
             Backend::Ollama => "ollama",
+            Backend::Nemotron => "nemotron",
         }
     }
 
@@ -84,6 +86,7 @@ pub struct HarnessConfig {
     pub claude_catalog_cached: bool,
     pub claude_model: String,
     pub ollama_models: Vec<String>,
+    pub nemotron_models: Vec<String>,
     pub openrouter_models: Vec<String>,
     pub openrouter_model: String,
     pub openrouter_reasoning: super::openrouter::Reasoning,
@@ -120,6 +123,7 @@ impl Default for HarnessConfig {
             claude_catalog_cached: false,
             claude_model: claude_models::FALLBACK[0].into(),
             ollama_models: Vec::new(),
+            nemotron_models: Vec::new(),
             openrouter_models: Vec::new(),
             openrouter_model: "openrouter/auto".into(),
             openrouter_reasoning: Default::default(),
@@ -169,6 +173,7 @@ impl HarnessConfig {
             Backend::Claude => &self.claude_models,
             Backend::OpenRouter => &self.openrouter_models,
             Backend::Ollama => &self.ollama_models,
+            Backend::Nemotron => &self.nemotron_models,
         }
     }
 
@@ -178,6 +183,7 @@ impl HarnessConfig {
             Backend::Grok => self.model.clone(),
             Backend::Claude => self.claude_model.clone(),
             Backend::OpenRouter => self.openrouter_model.clone(),
+            Backend::Nemotron => self.nemotron_models.first().cloned().unwrap_or_default(),
             Backend::Ollama => self
                 .ollama_models
                 .first()
@@ -698,6 +704,7 @@ pub struct LiveAgent {
 }
 
 pub struct AgentPool {
+    inference: Option<super::nemotron::Worker>,
     auth: claude_auth::Auth,
     pub agents: Vec<LiveAgent>,
     pub cfg: HarnessConfig,
@@ -736,7 +743,7 @@ impl AgentPool {
                     fs::create_dir_all(workdir.join(".claude"))?;
                     write_claude_mcp_config(&workdir, cfg, &a.token, a.game_id, a.role)?;
                 }
-                Backend::OpenRouter | Backend::Ollama => {
+                Backend::OpenRouter | Backend::Ollama | Backend::Nemotron => {
                     fs::create_dir_all(&workdir)?;
                     write_agent_token(&workdir, &a.token)?;
                 }
@@ -754,7 +761,9 @@ impl AgentPool {
                 child: Arc::new(ChildSlot::default()),
             });
         }
+        let inference = super::nemotron::Worker::start(&cfg.socket_path, &live)?;
         Ok(Self {
+            inference,
             auth,
             agents: live,
             cfg: cfg.clone(),
@@ -876,6 +885,10 @@ impl AgentPool {
         Ok(n)
     }
 
+    pub(super) fn release_inference(&mut self) {
+        self.inference.take();
+    }
+
     /// Kill all agent children and remove workdirs containing tokens.
     pub fn stop_all(&mut self) {
         for agent in &mut self.agents {
@@ -894,6 +907,7 @@ impl AgentPool {
                 }
             }
         }
+        self.release_inference();
         // Best-effort secret cleanup.
         if self.cfg.work_root.exists() {
             let _ = fs::remove_dir_all(&self.cfg.work_root);
@@ -1324,7 +1338,9 @@ fn establishes_session_for(backend: Backend, line: &str) -> bool {
     match backend {
         Backend::Grok => stream_line_establishes_session(line),
         Backend::Claude => stream_line_establishes_session_claude(line),
-        Backend::OpenRouter | Backend::Ollama => parse_openrouter_stream_line_usage(line).is_some(),
+        Backend::OpenRouter | Backend::Ollama | Backend::Nemotron => {
+            parse_openrouter_stream_line_usage(line).is_some()
+        }
     }
 }
 
@@ -1332,7 +1348,9 @@ fn parse_usage_for(backend: Backend, line: &str) -> Option<TickUsage> {
     match backend {
         Backend::Grok => parse_stream_line_usage(line),
         Backend::Claude => parse_claude_stream_line_usage(line),
-        Backend::OpenRouter | Backend::Ollama => parse_openrouter_stream_line_usage(line),
+        Backend::OpenRouter | Backend::Ollama | Backend::Nemotron => {
+            parse_openrouter_stream_line_usage(line)
+        }
     }
 }
 
@@ -1340,7 +1358,9 @@ fn apply_event_for(backend: Backend, log: &Mutex<Vec<LogLine>>, line: &str) {
     match backend {
         Backend::Grok => apply_stream_event(log, line),
         Backend::Claude => apply_claude_stream_event(log, line),
-        Backend::OpenRouter | Backend::Ollama => apply_openrouter_stream_event(log, line),
+        Backend::OpenRouter | Backend::Ollama | Backend::Nemotron => {
+            apply_openrouter_stream_event(log, line)
+        }
     }
 }
 
@@ -1358,7 +1378,11 @@ fn configure_chat_command(bin: &Path, cfg: &HarnessConfig, agent: &LiveAgent) ->
         .arg(agent.config.game_id.to_string())
         .arg("--role")
         .arg(role);
-    if agent.config.backend == Backend::Ollama {
+    if agent.config.backend == Backend::Nemotron {
+        cmd.env_remove("OPENROUTER_API_KEY")
+            .arg("--nemotron-model")
+            .arg(&agent.config.model);
+    } else if agent.config.backend == Backend::Ollama {
         cmd.env_remove("OPENROUTER_API_KEY")
             .arg("--ollama-model")
             .arg(&agent.config.model);
@@ -1413,7 +1437,7 @@ fn spawn_tick(
     let bin = match backend {
         Backend::Grok => cfg.grok_bin.clone(),
         Backend::Claude => cfg.claude_bin.clone(),
-        Backend::OpenRouter | Backend::Ollama => resolve_agent_mcp_bin(cfg),
+        Backend::OpenRouter | Backend::Ollama | Backend::Nemotron => resolve_agent_mcp_bin(cfg),
     };
     let mut cmd = match backend {
         Backend::Grok => {
@@ -1462,7 +1486,9 @@ fn spawn_tick(
         Backend::Claude => {
             configure_claude_command(cfg, agent, &label, prompt, &session_id, session_started)
         }
-        Backend::OpenRouter | Backend::Ollama => configure_chat_command(&bin, cfg, agent),
+        Backend::OpenRouter | Backend::Ollama | Backend::Nemotron => {
+            configure_chat_command(&bin, cfg, agent)
+        }
     };
 
     if backend == Backend::Claude {
@@ -1473,7 +1499,10 @@ fn spawn_tick(
     let lane = super::trajectory::actor(&agent.config.token);
     cmd.env_remove("BOTC_TRAJECTORY_STREAM");
     if let Some(lane) = &lane {
-        let chat = matches!(backend, Backend::OpenRouter | Backend::Ollama);
+        let chat = matches!(
+            backend,
+            Backend::OpenRouter | Backend::Ollama | Backend::Nemotron
+        );
         if chat {
             cmd.env("BOTC_TRAJECTORY_STREAM", "1");
         }
@@ -1592,8 +1621,10 @@ fn spawn_tick(
                         }
                     }
                 }
-                if matches!(backend, Backend::OpenRouter | Backend::Ollama)
-                    && line.contains("\"expired\"")
+                if matches!(
+                    backend,
+                    Backend::OpenRouter | Backend::Ollama | Backend::Nemotron
+                ) && line.contains("\"expired\"")
                 {
                     if let Ok(event) = serde_json::from_str::<Value>(&line) {
                         if event["type"] == "expired" {
@@ -1620,7 +1651,7 @@ fn spawn_tick(
     // Drain stdout concurrently while the child reads the prompt.
     if matches!(
         backend,
-        Backend::Claude | Backend::OpenRouter | Backend::Ollama
+        Backend::Claude | Backend::OpenRouter | Backend::Ollama | Backend::Nemotron
     ) {
         if let Some(mut stdin) = child.stdin.take() {
             use std::io::Write;

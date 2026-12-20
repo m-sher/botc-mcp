@@ -1,6 +1,6 @@
 //! Local-only inference for the token-bound chat runner.
 
-mod pacing;
+use super::pacing;
 
 use super::openrouter::{while_current, OnDelta};
 use serde_json::{json, Value};

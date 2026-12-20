@@ -34,7 +34,13 @@ pub(super) fn run(
     kickoff: &str,
     output: &mut impl Write,
 ) -> Result<(), String> {
-    let api_key = if args.ollama_model.is_some() {
+    let nano = args.nemotron_model.is_some();
+    let api_key = if nano {
+        if is_host {
+            return Err("Nemotron is benchmark player only".into());
+        }
+        None
+    } else if args.ollama_model.is_some() {
         botc_mcp::harness::ollama::require_local(model)?;
         None
     } else {
@@ -52,11 +58,25 @@ pub(super) fn run(
     let mut probe =
         SocketClient::connect(&args.socket).map_err(|_| "Cannot connect turn watcher")?;
     let trace = std::env::var_os("BOTC_TRAJECTORY_STREAM").is_some();
-    let mut complete = |wake: &Value, messages: &[Value], out: &mut dyn Write| {
+    let mut complete = |wake: &Value, state: &Value, messages: &[Value], out: &mut dyn Write| {
         let wake_id = wake["wake_id"].as_str().ok_or("missing wake id")?;
         let id = uuid::Uuid::new_v4().to_string();
+        let local = if nano {
+            Some(botc_mcp::harness::nemotron::Turn::begin(
+                &args.socket,
+                model,
+                wake,
+                state,
+                &mut || probe.wake_current(token, game_id, wake_id),
+                &mut |kind, text| emit(out, json!({"type":kind,"text":text})),
+            )?)
+        } else {
+            None
+        };
         if trace {
-            let body = if api_key.is_some() {
+            let body = if let Some(turn) = &local {
+                turn.request.clone()
+            } else if api_key.is_some() {
                 openrouter::request_body(model, messages, args.openrouter_reasoning)
             } else {
                 botc_mcp::harness::ollama::request_body(model, wake, messages)
@@ -81,21 +101,25 @@ pub(super) fn run(
             emit(out, json!({"type":kind,"text":text}))
         };
         let current = || probe.wake_current(token, game_id, wake_id);
-        let result = match api_key.as_deref() {
-            None => botc_mcp::harness::ollama::chat(model, wake, messages, &mut delta, current),
-            Some(key) => openrouter::chat(
-                model,
-                key,
-                messages,
-                args.openrouter_reasoning,
-                &mut delta,
-                current,
-            )
-            .map_err(|error| {
-                error
-                    .replace(key, "[redacted]")
-                    .replace(token, "[redacted]")
-            }),
+        let result = if let Some(turn) = local {
+            turn.complete(current, &mut delta)
+        } else {
+            match api_key.as_deref() {
+                None => botc_mcp::harness::ollama::chat(model, wake, messages, &mut delta, current),
+                Some(key) => openrouter::chat(
+                    model,
+                    key,
+                    messages,
+                    args.openrouter_reasoning,
+                    &mut delta,
+                    current,
+                )
+                .map_err(|error| {
+                    error
+                        .replace(key, "[redacted]")
+                        .replace(token, "[redacted]")
+                }),
+            }
         };
         if trace {
             let response = match &result {
@@ -307,7 +331,7 @@ fn game_loop(
     is_host: bool,
     kickoff: &str,
     call: &mut impl FnMut(&str, Value) -> Result<Value, String>,
-    complete: &mut impl FnMut(&Value, &[Value], &mut dyn Write) -> Result<Value, String>,
+    complete: &mut impl FnMut(&Value, &Value, &[Value], &mut dyn Write) -> Result<Value, String>,
     output: &mut impl Write,
 ) -> Result<(), String> {
     let tools = tool_descriptors(is_host);
@@ -373,8 +397,9 @@ fn game_loop(
         );
         let wake_id = prior_wake.as_str().ok_or("missing wake id")?;
         let mut expired = false;
+        let mut rejected_yes = false;
         for _ in 0..MAX_ROUNDS {
-            let state = match call(state_tool, json!({})) {
+            let mut state = match call(state_tool, json!({})) {
                 Ok(value) => value,
                 Err(error) if error == STALE_WAKE => {
                     expired = true;
@@ -410,7 +435,10 @@ fn game_loop(
             } else {
                 output
             };
-            let response = match complete(&wake, &messages, stream) {
+            if rejected_yes {
+                state["rejected_yes"] = json!(true);
+            }
+            let response = match complete(&wake, &state, &messages, stream) {
                 Err(error) if error == STALE_WAKE => {
                     expired = true;
                     break;
@@ -473,6 +501,9 @@ fn game_loop(
                 break;
             }
             let success = result.is_ok();
+            if !success && name == "vote" && arguments["support"] == true {
+                rejected_yes = true;
+            }
             let result = match result {
                 Ok(value) => json!({"result":value}),
                 Err(error) => json!({"error":error}),

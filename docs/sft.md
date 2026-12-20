@@ -51,5 +51,57 @@ token before and after training. Lower values mean higher probability for
 the reference actions. The vote probe generates up to 40 tokens greedily.
 It counts JSON format compliance and exact matches to the recorded decision.
 It does not adjudicate game legality or measure win rate. Review `base.jsonl`
-and `tuned.jsonl` beside the metrics. Gameplay evaluation requires a separate
-inference integration and fresh matches.
+and `tuned.jsonl` beside the metrics. Use fresh Benchmark games to evaluate gameplay.
+
+## Compare the adapter with the base model
+
+The TUI looks for `.sft/env/bin/python`, the base checkpoint under
+`.sft/nano/` and the adapter under `.sft/pilot/adapter/`. Install the decoder
+in that same environment and build the TUI and proxy together.
+
+```bash
+uv pip install --python .sft/env/bin/python llguidance==1.11.0
+cargo build --bins
+./target/debug/botc-tui
+```
+
+Press `B`, then lowercase `n` for **Base vs pilot**. This replaces the
+selection with the local pair and clears the anchor. Press uppercase `N`
+to change table sizes, `R` to review, and Enter to launch. The first load
+can take several seconds. Use `4` for Split or `p` to toggle autoplay.
+Individual models also appear under the `nemotron:` prefix in the pool.
+The pilot ID includes the first eight hexadecimal digits of the adapter
+weights' SHA-256 digest so new weights receive a separate rating.
+
+One offline Python worker loads the checkpoint and switches the adapter
+on or off per seat. It uses a fresh attention cache for each action.
+The worker requires 9,700 MiB free and a temperature below 68°C at startup.
+The harness releases it when the game ends or closes. Local requests share
+the [GPU pacing controls](harness.md#gpu-load). Keep Ollama out of the same
+lineup so two model servers do not compete for device memory.
+
+Both models receive the same prompt format as the exporter. Greedy decoding
+constrains the JSON to the current task. In particular, a vote uses the
+actual nominee. The model chooses support or opposition, and can pass when
+eligible. Invalid yes votes are excluded on retry. Speech uses up to 320
+characters without double quotes or backslashes. The local models can speak,
+nominate, vote, make night choices and submit morning guesses. They do not
+request additional tools, direct replies or mid-day guess updates. These
+conditions differ from the unconstrained offline vote probe.
+
+## Collect training examples
+
+Private trajectories are enabled by default. Leave `BOTC_TRAJECTORIES`
+unset when collecting games. Keep Claude demonstrations separate by running
+the default export. To also include winning Nemotron players, run
+
+```bash
+python3 -B scripts/export_sft.py --include-nemotron
+```
+
+This writes `.sft/mixed/train.jsonl` and `.sft/mixed/eval.jsonl`. Each
+local sample includes a `source` model key. Its request and response must
+match the same model, wake and request ID and the engine must accept the
+matching action. Inspect generated examples before using them as targets.
+Keep the original evaluation games fixed for longitudinal comparisons.
+Playing a game does not automatically retrain or overwrite the adapter.

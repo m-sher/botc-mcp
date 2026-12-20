@@ -57,7 +57,7 @@ impl Proposal {
         for s in &self.table {
             let b = s.model.split_once(':').map_or("grok", |x| x.0);
             if b != "openrouter" {
-                if b != "ollama" {
+                if !matches!(b, "ollama" | "nemotron") {
                     cost = None;
                 }
                 continue;

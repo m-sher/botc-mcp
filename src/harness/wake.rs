@@ -555,7 +555,13 @@ fn try_deliver(
             );
             guard.outstanding.insert(actor, env.clone());
             let (summary, _) = public_summary(game);
-            return Deliver::Wake(wake_json(&env, &summary, guard.morning.as_ref(), actor));
+            return Deliver::Wake(wake_json(
+                &env,
+                &summary,
+                guard.morning.as_ref(),
+                actor,
+                game,
+            ));
         }
 
         if let Some(target) = plan
@@ -584,7 +590,7 @@ fn try_deliver(
                 env.kind,
                 env.wake_id
             );
-            let out = wake_json(&env, &summary, guard.morning.as_ref(), actor);
+            let out = wake_json(&env, &summary, guard.morning.as_ref(), actor, game);
             guard.outstanding.insert(actor, env);
             return Deliver::Wake(out);
         }
@@ -750,6 +756,7 @@ fn wake_json(
     public_summary: &str,
     morning: Option<&morning::Morning>,
     actor: WakeActor,
+    game: &Game,
 ) -> Value {
     let mut prompt = env.prompt_text.clone();
     if let Some(m) = morning {
@@ -766,13 +773,36 @@ fn wake_json(
         "retry": false,
         "hint": "Take the legal action(s) described in prompt, then call await_turn again. If you see the same wake_id twice, finish the action (redelivery after timeout is normal).",
     });
-    if let SchedTarget::Player {
-        task: PlayerTask::Morning { day, count },
-        ..
-    } = &env.target
-    {
-        wake["day"] = json!(day);
-        wake["player_count"] = json!(count);
+    if let SchedTarget::Player { seat, task } = &env.target {
+        wake["player_count"] = json!(game.seats.len());
+        match task {
+            PlayerTask::Morning { day, .. } => wake["day"] = json!(day),
+            PlayerTask::Vote { can_pass, .. } => {
+                wake["nominee"] = json!(game.current_nomination.as_ref().map(|n| n.target.0));
+                wake["can_pass"] = json!(can_pass);
+            }
+            PlayerTask::NightWake { .. } => {
+                wake["living"] = json!(game
+                    .seats
+                    .iter()
+                    .filter(|s| s.alive)
+                    .map(|s| s.id.0)
+                    .collect::<Vec<_>>())
+            }
+            PlayerTask::Discuss { .. } | PlayerTask::Nominate => {
+                let can_nominate =
+                    !game.day_nominators.contains(seat) && game.seats[seat.0 as usize].alive;
+                wake["nomination_targets"] = json!(game
+                    .seats
+                    .iter()
+                    .filter(|s| can_nominate
+                        && s.alive
+                        && s.id != *seat
+                        && !game.day_nominees.contains(&s.id))
+                    .map(|s| s.id.0)
+                    .collect::<Vec<_>>());
+            }
+        }
     }
     if let Some(tool) = required_host_tool(&env.target) {
         wake["required_host_tool"] = json!(tool);
