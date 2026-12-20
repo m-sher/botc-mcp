@@ -40,6 +40,13 @@ struct Args {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-player-prompts"))
+    {
+        return openrouter::render_examples().unwrap_or_else(|e| {
+            eprintln!("Unable to render player prompts: {e}");
+            std::process::exit(1);
+        });
+    }
     let args = Args::parse();
     let token = std::fs::read_to_string(&args.token_file)
         .unwrap_or_else(|e| {

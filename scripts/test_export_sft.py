@@ -54,6 +54,39 @@ class DatasetTest(unittest.TestCase):
         for hidden in ["Drunk", "failed", "secret", "future", "Hello"]:
             self.assertNotIn(hidden, str(messages[:-1]))
 
+    def test_full_wake_rules_and_prior_actions_only(self):
+        prompt = "Speak. " + "x" * 2000 + " End of wake."
+        wake = tool(
+            "await_turn", {"status": "wake", "kind": "discuss", "prompt": prompt}
+        )
+        first, second = examples(
+            [
+                tool(
+                    "get_private_state",
+                    {"seat": 2, "character_label": "Chef", "alive": True},
+                ),
+                wake,
+                tool("say", {}, text="Earlier claim"),
+                wake,
+                tool("say", {}, text="Future claim"),
+            ],
+            7,
+        )
+        system, user, _ = second["messages"]
+        self.assertEqual(system["content"], "detailed thinking on")
+        for text in [
+            prompt,
+            "Players at table: 7",
+            "Tool descriptors:",
+            '"alive":true',
+            "Your role rules:",
+            "docs/roles/townsfolk/chef.md",
+            "Earlier claim",
+        ]:
+            self.assertIn(text, user["content"])
+        self.assertNotIn("Earlier claim", first["messages"][1]["content"])
+        self.assertNotIn("Future claim", user["content"])
+
     def test_reconnect_and_idle_clear_wakes(self):
         state = tool("get_private_state", {"character_label": "Empath"})
         wake = tool("await_turn", {"status": "wake", "kind": "vote", "prompt": "Vote"})

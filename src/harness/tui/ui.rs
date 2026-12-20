@@ -63,7 +63,7 @@ impl App {
                 self.cfg.openrouter_reasoning = preset;
                 self.reason_menu = false;
                 self.status = format!(
-                    "OpenRouter reasoning set to {} for all seats",
+                    "OpenRouter + Nano reasoning set to {} for all seats",
                     preset.label()
                 );
             }

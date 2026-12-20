@@ -126,7 +126,7 @@ the requested ID, including any routing suffix. For comparisons between specific
 choose explicit IDs since an automatic router may select different models across requests.
 
 Click the **reasoning** control or press **Shift+T** to choose a budget directly. Press **`t` during setup** to cycle the [reasoning setting](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)
-for every OpenRouter seat, including the host. Set `OPENROUTER_REASONING` to choose a startup value.
+for every OpenRouter seat, including the host, and [local Nano seats](sft.md#compare-the-adapter-with-the-base-model). Set `OPENROUTER_REASONING` to choose a startup value.
 
 | Value | Request per completion |
 | --- | --- |
@@ -171,7 +171,7 @@ model or **All seats** to give the whole table the same backend and model.
 | `b` / `/` | Cycle backends / search the current backend |
 | `B` | Open [Benchmark mode](#benchmark-mode) |
 | `a` / `p` | Copy to all seats / players only |
-| `t` / Shift+T | Cycle the OpenRouter reasoning preset / open the menu |
+| `t` / Shift+T | Cycle the OpenRouter and Nano reasoning preset / open the menu |
 | `r` / `s` | Reroll roles / suggest models for fixed roles in an unranked game |
 | Enter | Launch with the displayed roles and models |
 | `?` | Show shortcuts, backend paths and log locations |

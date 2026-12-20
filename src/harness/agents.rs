@@ -1387,9 +1387,10 @@ fn configure_chat_command(bin: &Path, cfg: &HarnessConfig, agent: &LiveAgent) ->
             .arg("--ollama-model")
             .arg(&agent.config.model);
     } else {
-        cmd.arg("--openrouter-model")
-            .arg(&agent.config.model)
-            .arg("--openrouter-reasoning")
+        cmd.arg("--openrouter-model").arg(&agent.config.model);
+    }
+    if agent.config.backend != Backend::Ollama {
+        cmd.arg("--openrouter-reasoning")
             .arg(cfg.openrouter_reasoning.label());
     }
     cmd.stdin(Stdio::piped())
@@ -1512,7 +1513,7 @@ fn spawn_tick(
             "model":agent.config.model, "capture":if chat{"messages"}else{"cli_stream"},
             "prompt":prompt,
             "tools":(!chat).then(||super::proxy_acl::tool_descriptors(agent.config.role==AgentRole::Host)),
-            "reasoning":(backend==Backend::OpenRouter).then(||cfg.openrouter_reasoning.label())
+            "reasoning":matches!(backend,Backend::OpenRouter|Backend::Nemotron).then(||cfg.openrouter_reasoning.label())
         }));
     }
     let mut child = match cmd.spawn() {

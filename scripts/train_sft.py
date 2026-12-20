@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 import torch
-from export_sft import records
+from export_sft import CONTEXT_LIMIT, records
 from peft import LoraConfig, TaskType, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -51,7 +51,9 @@ def encode(tokenizer, row):
     messages = row["messages"]
     prompt = tokenizer.apply_chat_template(messages[:-1], add_generation_prompt=True)
     action = tokenizer.encode(messages[-1]["content"], add_special_tokens=False)
-    if len(prompt) + len(action) > 1536:
+    if messages[0]["content"] == "detailed thinking on":
+        prompt += tokenizer.encode("<think>\n\n</think>\n\n", add_special_tokens=False)
+    if len(prompt) + len(action) + 1 > CONTEXT_LIMIT:
         raise ValueError("Example exceeds pilot context budget")
     return prompt, action + [tokenizer.eos_token_id], row["kind"]
 

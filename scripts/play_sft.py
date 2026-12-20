@@ -11,7 +11,7 @@ import threading
 from contextlib import nullcontext
 from pathlib import Path
 
-from export_sft import compact, prompt_messages
+from export_sft import CONTEXT_LIMIT, compact, nano_messages
 
 BASE = "base-4b"
 WEIGHTS = Path(".sft/nano")
@@ -65,7 +65,12 @@ def grammar(wake, state, roles):
             actions.append({"tool": "pass_vote", "arguments": {}})
         return choices(actions)
     if kind in ("discuss", "nominate"):
-        speech = r'\{"tool":"say","arguments":\{"text":"[^"\\\x00-\x1f]{1,320}"\}\}'
+        target = choices(range(count))
+        speech = (
+            r'\{"tool":"say","arguments":\{"text":"([^"\\\x00-\x1f]|\\["\\nrt])+"(,"to":'
+            + target
+            + r")?\}\}"
+        )
         nominations = [
             {"tool": "nominate", "arguments": {"target": i}}
             for i in wake["nomination_targets"]
@@ -94,14 +99,71 @@ def grammar(wake, state, roles):
     )
 
 
+def extra_actions(wake, roles):
+    tools = [
+        {"tool": name, "arguments": {}}
+        for name in (
+            "get_public_state",
+            "get_public_log",
+            "get_private_state",
+            "list_characters",
+            "list_rules_topics",
+        )
+    ]
+    extras = [
+        choices(tools),
+        r'\{"tool":"get_rules_topic","arguments":\{"topic":"[a-z_]+"\}\}',
+    ]
+    if roles:
+        extras.append(
+            r'\{"tool":"get_character_rules","arguments":\{"character":'
+            + choices(roles)
+            + r"\}\}"
+        )
+        if wake["kind"] != "morning_guesses":
+            update = (
+                r'\{"seat":'
+                + choices(range(wake["player_count"]))
+                + ',"role":'
+                + choices(roles)
+                + r',"confidence":"(low|medium|high)"\}'
+            )
+            extras.append(
+                r'\{"tool":"update_role_guesses","arguments":\{"updates":\['
+                + update
+                + "(,"
+                + update
+                + r")*\]\}\}"
+            )
+    if wake["kind"] in ("discuss", "nominate"):
+        extras.append(
+            r'\{"tool":"day_action","arguments":\{"payload":\{"action":"slay","target":'
+            + choices(range(wake["player_count"]))
+            + r"\}\}\}"
+        )
+    return "|".join(extras)
+
+
 def prepare(request):
-    wake, state = request["wake"], request["state"]
+    wake, state, roles = request["wake"], request["state"], request["roles"]
+    effort = request["reasoning"]
+    budget = {
+        "off": 0,
+        "auto": 128,
+        "low": 128,
+        "medium": 256,
+        "high": 512,
+        "1024": 1024,
+        "2048": 2048,
+        "4096": 4096,
+    }[effort]
     return {
         "model": request["model"],
-        "messages": prompt_messages(wake, state, directed=False),
-        "regex": grammar(wake, state, request["roles"]),
+        "messages": nano_messages(request["messages"], budget > 0),
+        "regex": grammar(wake, state, roles) + "|" + extra_actions(wake, roles),
         "do_sample": False,
-        "max_new_tokens": 384,
+        "reasoning_budget": budget,
+        "max_new_tokens": 768,
     }
 
 
@@ -133,7 +195,10 @@ def load(ids):
         tokens = tokenizer.apply_chat_template(
             req["messages"], add_generation_prompt=True
         )
-        if len(tokens) > 4096:
+        if (
+            len(tokens) + req["reasoning_budget"] + req["max_new_tokens"]
+            > CONTEXT_LIMIT
+        ):
             raise ValueError("Observation too long")
         matcher = LLMatcher(
             constraint_tokenizer, LLMatcher.grammar_from_regex(req["regex"])
@@ -146,7 +211,46 @@ def load(ids):
             if adapter and req["model"] == BASE
             else nullcontext()
         )
+
+        steps = 0
+
+        def step():
+            nonlocal past, pending, steps
+            while pending:
+                if select.select([conn], [], [], 0)[0]:
+                    raise ConnectionAbortedError()
+                steps += 1
+                if steps % 128 == 0:
+                    while temperature() >= 68:
+                        if select.select([conn], [], [], 2)[0]:
+                            raise ConnectionAbortedError()
+                chunk, pending = pending[:512], pending[512:]
+                out = model(
+                    torch.tensor([chunk], device="cuda"),
+                    past_key_values=past,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+                past = out.past_key_values
+            return out.logits[0, -1]
+
         with ctx:
+            thoughts = []
+            if req["reasoning_budget"]:
+                pending = pending + tokenizer.encode(
+                    "<think>\n", add_special_tokens=False
+                )
+                for _ in range(req["reasoning_budget"]):
+                    token = step().argmax().item()
+                    if token == tokenizer.eos_token_id:
+                        break
+                    thoughts.append(token)
+                    pending = [token]
+                    if "</think>" in tokenizer.decode(thoughts[-8:]):
+                        break
+                if "</think>" not in tokenizer.decode(thoughts[-8:]):
+                    pending += tokenizer.encode("\n</think>", add_special_tokens=False)
+                pending += tokenizer.encode("\n\n", add_special_tokens=False)
             while not matcher.is_accepting():
                 if select.select([conn], [], [], 0)[0]:
                     raise ConnectionAbortedError()
@@ -160,17 +264,11 @@ def load(ids):
                     generated.extend(forced)
                     pending = pending + forced
                     continue
-                out = model(
-                    torch.tensor([pending], device="cuda"),
-                    past_key_values=past,
-                    use_cache=True,
-                    logits_to_keep=1,
-                )
-                past = out.past_key_values
+                logits = step()
                 mask = torch.frombuffer(
                     bytearray(matcher.compute_logit_bias()), dtype=torch.uint8
                 ).to("cuda")
-                logits = out.logits[0, -1].masked_fill(mask == 0, float("-inf"))
+                logits = logits.masked_fill(mask == 0, float("-inf"))
                 token = logits.argmax().item()
                 if not matcher.consume_token(token):
                     raise ValueError("Invalid token")
@@ -185,7 +283,8 @@ def load(ids):
             "choices": [{"message": {"content": text}}],
             "usage": {
                 "prompt_tokens": len(tokens),
-                "completion_tokens": len(generated),
+                "completion_tokens": len(generated) + len(thoughts),
+                "completion_tokens_details": {"reasoning_tokens": len(thoughts)},
             },
         }
 

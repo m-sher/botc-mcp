@@ -3,7 +3,9 @@
 import argparse
 import json
 import os
+import subprocess
 from collections import Counter
+from functools import cache
 from pathlib import Path
 
 ACTIONS = {
@@ -13,8 +15,37 @@ ACTIONS = {
     "night_action": ("night_action",),
     "vote": ("vote", "pass_vote"),
 }
-SYSTEM = """detailed thinking off
-Play Trouble Brewing to win for your team. Return one JSON action {"tool":"name","arguments":{}} without commentary or game_id. Use integer seat IDs. say takes %s. nominate takes target. vote takes nominee and boolean support. pass_vote takes no arguments. night_action takes payload. submit_role_guesses takes day, roles and confidence arrays in seat order with low, medium or high confidence."""
+CONTEXT_LIMIT = 16384
+
+
+def nano_messages(messages, thinking=True):
+    system, user = messages
+    return [
+        {
+            "role": "system",
+            "content": "detailed thinking " + ("on" if thinking else "off"),
+        },
+        {"role": "user", "content": system["content"] + "\n\n" + user["content"]},
+    ]
+
+
+@cache
+def renderer():
+    root = Path(__file__).resolve().parents[1]
+    build = subprocess.run(
+        ["cargo", "build", "--bin", "botc-agent-mcp", "--message-format=json"],
+        cwd=root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if build.returncode:
+        raise RuntimeError(build.stderr + build.stdout)
+    return next(
+        row["executable"]
+        for row in map(json.loads, build.stdout.splitlines())
+        if row.get("executable") and row["target"]["name"] == "botc-agent-mcp"
+    )
 
 
 def compact(value):
@@ -25,39 +56,6 @@ def records(path):
     with path.open() as source:
         for line in source:
             yield json.loads(line)
-
-
-def prompt_messages(task, data, *, directed=True):
-    private = {
-        key: data[key]
-        for key in (
-            "seat",
-            "character_label",
-            "team_label",
-            "private_messages_since",
-        )
-        if key in data
-    }
-    brief = task["prompt"].split("## How to check", 1)[0][:850]
-    public = task.get("public_summary", "")
-    roster, _, events = public.partition("recent public events:")
-    question = "\n".join(
-        [
-            "Private state " + compact(private),
-            brief,
-            roster,
-            "Recent public events",
-            events[-1500:],
-            "Allowed tools " + ", ".join(ACTIONS[task["kind"]]),
-        ]
-    )
-    return [
-        {
-            "role": "system",
-            "content": SYSTEM % ("text and optional to" if directed else "text only"),
-        },
-        {"role": "user", "content": question},
-    ]
 
 
 def arguments(row):
@@ -96,6 +94,11 @@ def local_examples(rows, model):
                 and req["request"]["model"] == reply["response"].get("model") == model
             ):
                 continue
+            if req["request"]["messages"][0]["content"] not in (
+                "detailed thinking on",
+                "detailed thinking off",
+            ):
+                continue
             content = reply["response"].get("content")
             if not content:
                 continue
@@ -120,10 +123,35 @@ def local_examples(rows, model):
             wake = None
 
 
-def examples(rows):
+def render(turns):
+    if not turns:
+        return
+    result = subprocess.run(
+        [renderer(), "render-player-prompts"],
+        input=compact(turns),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for turn, messages in zip(turns, json.loads(result.stdout), strict=True):
+        action = {k: turn[k] for k in ("tool", "arguments")}
+        yield {
+            "run": turn["run"],
+            "seat": turn["actor"],
+            "seq": turn["seq"],
+            "kind": turn["wake"]["kind"],
+            "messages": nano_messages(messages)
+            + [{"role": "assistant", "content": compact(action)}],
+        }
+
+
+def examples(rows, count=5):
     private = wake = None
+    turns = []
     for row in rows:
         if row["event"] == "session_start":
+            yield from render(turns)
+            turns = []
             private = wake = None
         if row["event"] != "tool":
             continue
@@ -134,27 +162,43 @@ def examples(rows):
             continue
         data = row["result"].get("structuredContent", {})
         if name == "get_private_state":
-            private = data
+            private = {
+                k: v
+                for k, v in data.items()
+                if k
+                in (
+                    "name",
+                    "seat",
+                    "alive",
+                    "character_label",
+                    "team_label",
+                    "rules_path",
+                    "private_messages_since",
+                    "awaiting_action",
+                    "awaiting",
+                )
+            }
         elif name == "await_turn" and data.get("status") == "wake":
             wake = data
         elif wake and name in ACTIONS.get(wake.get("kind"), ()):
             task, wake = wake, None
-            if not private or "character_label" not in private:
+            if not private or not private.get("character_label"):
                 continue
-            args = arguments(row)
-            yield {
-                "run": row["run_id"],
-                "seat": row["actor"],
-                "seq": row["seq"],
-                "kind": task["kind"],
-                "messages": prompt_messages(task, private)
-                + [
-                    {
-                        "role": "assistant",
-                        "content": compact({"tool": name, "arguments": args}),
-                    },
-                ],
-            }
+            turns.append(
+                {
+                    "run": row["run_id"],
+                    "actor": row["actor"],
+                    "seq": row["seq"],
+                    "game": row.get("game_id", 1),
+                    "count": count,
+                    "wake": task,
+                    "state": {"seat": int(row["actor"][1:]), **private},
+                    "tool": name,
+                    "arguments": arguments(row),
+                    "result": data,
+                }
+            )
+    yield from render(turns)
 
 
 def eligible(directory, include_nemotron=False):
@@ -181,7 +225,11 @@ def eligible(directory, include_nemotron=False):
             for r in rows
         ):
             continue
-        samples.extend(local_examples(rows, seat["model"]) if local else examples(rows))
+        samples.extend(
+            local_examples(rows, seat["model"])
+            if local
+            else examples(rows, len(result["seats"]))
+        )
     if samples:
         return result["ts_unix_ms"], result["winner"], samples
     return None

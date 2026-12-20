@@ -234,7 +234,7 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &mut App) {
             text(
                 f,
                 row(inside, 11),
-                " OpenRouter reasoning · all seats",
+                " OpenRouter + Nano reasoning · all seats",
                 MUTED,
             );
             button(
@@ -282,7 +282,7 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &mut App) {
             text(
                 f,
                 row(inside, 3),
-                " t changes reasoning for all OpenRouter seats.",
+                " t changes reasoning for OpenRouter and Nano seats.",
                 MUTED,
             );
         }
@@ -290,14 +290,14 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 pub(super) fn budget(f: &mut Frame, area: Rect, app: &mut App) {
-    let block = panel("OpenRouter reasoning  /  All seats");
+    let block = panel("OpenRouter + Nano reasoning  /  All seats");
     let inner = block.inner(area);
     f.render_widget(block, area);
     let desc = [
-        "Provider default",
-        "Less effort",
-        "Balanced effort",
-        "More effort",
+        "Provider default / Nano 128",
+        "Less effort / Nano 128",
+        "Balanced effort / Nano 256",
+        "More effort / Nano 512",
         "1,024 tokens",
         "2,048 tokens",
         "4,096 tokens",

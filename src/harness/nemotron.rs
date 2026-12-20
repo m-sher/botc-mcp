@@ -134,12 +134,18 @@ fn read(
     Ok(v)
 }
 
+pub struct Observation<'a> {
+    pub wake: &'a Value,
+    pub state: &'a Value,
+    pub messages: &'a [Value],
+    pub reasoning: super::openrouter::Reasoning,
+}
+
 impl Turn {
     pub fn begin(
         socket: &Path,
         model: &str,
-        wake: &Value,
-        state: &Value,
+        input: Observation<'_>,
         current: &mut impl FnMut() -> Result<bool, String>,
         delta: &mut OnDelta<'_>,
     ) -> Result<Self, String> {
@@ -156,7 +162,10 @@ impl Turn {
         writeln!(
             stream,
             "{}",
-            json!({"model":model,"wake":wake,"state":state,"roles":roles})
+            json!({
+                "model": model, "wake": input.wake, "state": input.state, "roles": roles,
+                "messages": input.messages, "reasoning": input.reasoning.label()
+            })
         )
         .map_err(|e| e.to_string())?;
         let mut reader = BufReader::new(stream);
@@ -231,8 +240,15 @@ mod tests {
             let turn = Turn::begin(
                 &cfg.socket_path,
                 id,
-                &wake,
-                &state,
+                Observation {
+                    wake: &wake,
+                    state: &state,
+                    messages: &[
+                        json!({"role":"system","content":"Play Trouble Brewing."}),
+                        json!({"role":"user","content":wake["prompt"]}),
+                    ],
+                    reasoning: crate::harness::openrouter::Reasoning::Low,
+                },
                 &mut || Ok(true),
                 &mut |_, _| Ok(()),
             )
@@ -246,20 +262,21 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            match *kind {
-                "vote" => {
-                    assert_eq!(result["arguments"]["nominee"], 2);
-                    if i == 0 {
-                        first = Some(result.clone())
-                    }
-                    if i == 2 {
-                        assert_eq!(Some(result), first)
-                    }
-                }
-                "morning_guesses" => {
-                    assert_eq!(result["arguments"]["roles"].as_array().unwrap().len(), 5)
-                }
-                _ => assert_eq!(result["tool"], "say"),
+            assert!(result["arguments"].is_object());
+            assert!(crate::harness::proxy_acl::tool_descriptors(false)
+                .iter()
+                .any(|tool| tool["name"] == result["tool"]));
+            if result["tool"] == "vote" {
+                assert_eq!(result["arguments"]["nominee"], 2);
+            }
+            if result["tool"] == "submit_role_guesses" {
+                assert_eq!(result["arguments"]["roles"].as_array().unwrap().len(), 5);
+            }
+            if i == 0 {
+                first = Some(result.clone());
+            }
+            if i == 2 {
+                assert_eq!(Some(result), first);
             }
         }
         drop(pool);

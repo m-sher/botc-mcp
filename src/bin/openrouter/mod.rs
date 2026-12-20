@@ -5,8 +5,7 @@ use std::io::Write;
 use std::thread;
 use std::time::Duration;
 
-use botc_mcp::harness::{openrouter, proxy_acl, socket::SocketClient};
-#[cfg(test)]
+use botc_mcp::harness::{nemotron, openrouter, proxy_acl, socket::SocketClient};
 use botc_mcp::mcp_server;
 use serde_json::{json, Value};
 
@@ -62,11 +61,15 @@ pub(super) fn run(
         let wake_id = wake["wake_id"].as_str().ok_or("missing wake id")?;
         let id = uuid::Uuid::new_v4().to_string();
         let local = if nano {
-            Some(botc_mcp::harness::nemotron::Turn::begin(
+            Some(nemotron::Turn::begin(
                 &args.socket,
                 model,
-                wake,
-                state,
+                nemotron::Observation {
+                    wake,
+                    state,
+                    messages,
+                    reasoning: args.openrouter_reasoning,
+                },
                 &mut || probe.wake_current(token, game_id, wake_id),
                 &mut |kind, text| emit(out, json!({"type":kind,"text":text})),
             )?)
@@ -327,6 +330,76 @@ fn completes_wake(kind: &str, tool: &str) -> bool {
     }
 }
 
+fn chat_messages(
+    system: &str,
+    prompt: &str,
+    state_tool: &str,
+    state: &Value,
+    rules: &Value,
+    history: &VecDeque<String>,
+) -> [Value; 2] {
+    let user = format!(
+        "Current wake:\n{prompt}\n\nCurrent {state_tool}:\n{}\n\nYour role rules:\n{}\n\nRecent interaction history:\n{}",
+        bounded(state, MAX_RESULT_BYTES),
+        bounded(rules, MAX_RESULT_BYTES),
+        history.iter().cloned().collect::<Vec<_>>().join("\n")
+    );
+    [
+        json!({"role":"system","content":system}),
+        json!({"role":"user","content":user}),
+    ]
+}
+
+pub(super) fn render_examples() -> Result<(), String> {
+    use botc_mcp::{game::SeatId, harness::prompts::player_kickoff};
+    let rows: Vec<Value> = serde_json::from_reader(std::io::stdin()).map_err(|e| e.to_string())?;
+    let store = mcp_server::new_shared_store();
+    let mut history = VecDeque::new();
+    let mut output = Vec::new();
+    for row in rows {
+        let state = &row["state"];
+        let seat = state["seat"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or("missing seat")?;
+        let kickoff = player_kickoff(
+            row["actor"].as_str().ok_or("missing actor")?,
+            SeatId(seat),
+            row["game"].as_u64().ok_or("missing game")?,
+            row["count"].as_u64().ok_or("missing count")? as usize,
+        );
+        let system = system_prompt(false, &kickoff, &tool_descriptors(false));
+        let rules = mcp_server::invoke_named_tool(
+            &store,
+            "get_character_rules",
+            json!({"character":state["character_label"]}),
+        )?;
+        let rules = rules.get("structuredContent").ok_or("unknown character")?;
+        let wake = &row["wake"];
+        let prompt = bounded_text(
+            wake_context(wake["prompt"].as_str().ok_or("missing prompt")?),
+            MAX_RESULT_BYTES,
+        );
+        remember(
+            &mut history,
+            json!({"wake_kind":wake["kind"],"wake_id":wake["wake_id"]}),
+        );
+        output.push(chat_messages(
+            &system,
+            &prompt,
+            "get_private_state",
+            state,
+            rules,
+            &history,
+        ));
+        remember(
+            &mut history,
+            json!({"tool":row["tool"],"arguments":row["arguments"],"notes":null,"outcome":{"result":row["result"]}}),
+        );
+    }
+    serde_json::to_writer(std::io::stdout(), &output).map_err(|e| e.to_string())
+}
+
 fn game_loop(
     is_host: bool,
     kickoff: &str,
@@ -415,16 +488,7 @@ fn game_loop(
                 }
             }
 
-            let user = format!(
-                "Current wake:\n{prompt}\n\nCurrent {state_tool}:\n{}\n\nYour role rules:\n{}\n\nRecent interaction history:\n{}",
-                bounded(&state, MAX_RESULT_BYTES),
-                bounded(&rules, MAX_RESULT_BYTES),
-                history.iter().cloned().collect::<Vec<_>>().join("\n")
-            );
-            let messages = [
-                json!({"role":"system","content":system}),
-                json!({"role":"user","content":user}),
-            ];
+            let messages = chat_messages(&system, &prompt, state_tool, &state, &rules, &history);
             emit(
                 output,
                 json!({"type":"status", "text":format!("Requesting action · {kind}")}),

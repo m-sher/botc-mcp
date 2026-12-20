@@ -970,7 +970,7 @@ impl App {
             KeyCode::Char('t') if self.focus == Focus::Setup => {
                 self.cfg.openrouter_reasoning = self.cfg.openrouter_reasoning.next_choice();
                 self.status = format!(
-                    "All OpenRouter seats · reasoning per request: {} (provider dependent)",
+                    "OpenRouter + Nano seats · reasoning per request: {} (provider dependent)",
                     self.cfg.openrouter_reasoning.label()
                 );
             }

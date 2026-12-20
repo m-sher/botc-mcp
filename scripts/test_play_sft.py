@@ -80,14 +80,62 @@ class PlayTest(unittest.TestCase):
         guesses["arguments"]["roles"].pop()
         self.assertIsNone(re.fullmatch(pattern, compact(guesses)))
 
+    def test_directed_speech_reads_and_guess_updates(self):
+        request = prepare(
+            {
+                "wake": self.choices("discuss", nomination_targets=[]),
+                "model": "base-4b",
+                "roles": ["Chef", "Imp"],
+                "state": {},
+                "reasoning": "medium",
+                "messages": [{"content": "Instructions"}, {"content": "Wake"}],
+            }
+        )
+        self.assertEqual(request["reasoning_budget"], 256)
+        for name, args in [
+            ("say", {"text": 'He said "Hi" ' * 30, "to": 2}),
+            ("get_character_rules", {"character": "Chef"}),
+            (
+                "update_role_guesses",
+                {"updates": [{"seat": 2, "role": "Chef", "confidence": "low"}]},
+            ),
+            ("day_action", {"payload": {"action": "slay", "target": 2}}),
+        ]:
+            self.assertIsNotNone(
+                re.fullmatch(
+                    request["regex"], compact({"tool": name, "arguments": args})
+                )
+            )
+        self.assertIsNone(
+            re.fullmatch(
+                request["regex"], compact({"tool": "get_host_state", "arguments": {}})
+            )
+        )
+
     def test_export_matches_exact_turn_and_accepted_action(self):
         wake = self.choices(
             "vote", nominee=1, can_pass=False, wake_id="w", status="wake"
         )
         state = {"character_label": "Chef", "true_character": "Drunk"}
-        req = prepare({"wake": wake, "state": state, "model": "base-4b", "roles": []})
+        system = "Full game instructions"
+        user = "Chef role rules and history " + "x" * 10000
+        request = {
+            "wake": wake,
+            "state": state,
+            "model": "base-4b",
+            "roles": [],
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "reasoning": "low",
+        }
+        req = prepare(request)
+        self.assertEqual(req["reasoning_budget"], 128)
+        self.assertEqual(req["messages"][1]["content"], system + "\n\n" + user)
+        self.assertEqual(prepare(dict(request, reasoning="off"))["reasoning_budget"], 0)
         self.assertNotIn("Drunk", json.dumps(req))
-        self.assertIn("say takes text only", req["messages"][0]["content"])
+        self.assertEqual("detailed thinking on", req["messages"][0]["content"])
         content = compact(
             {"tool": "vote", "arguments": {"nominee": 1, "support": True}}
         )
