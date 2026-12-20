@@ -21,6 +21,11 @@ fn good(s: &Seat) -> bool {
     s.role.team() == Team::Good
 }
 impl Proposal {
+    pub(crate) fn exceeds_budget(&self, c: &Config) -> bool {
+        c.requests.is_some_and(|r| self.requests[1] > r)
+            || c.dollars
+                .is_some_and(|d| self.dollars.is_some_and(|v| v[1] > d))
+    }
     pub fn reverse(&self) -> Table {
         let mut out = self.table.clone();
         for side in [true, false] {
@@ -100,9 +105,7 @@ impl Proposal {
             self.warnings
                 .push("Some costs unknown. CLI subscription usage is unpriced.".into());
         }
-        if c.requests.is_some_and(|r| self.requests[1] > r)
-            || c.dollars.is_some_and(|d| cost.is_some_and(|v| v[1] > d))
-        {
+        if self.exceeds_budget(c) {
             self.warnings.push("Estimated budget exceeded".into());
         }
         if self

@@ -63,7 +63,9 @@ or press `w` to follow the current turn. Press `4` for Split and Esc to return t
 To [benchmark models](docs/harness.md#benchmark-mode), press `B` in setup,
 select at least two models with Space and press `R` to review teams.
 Use ← and → to compare alternatives. Press Enter to start the displayed game.
-Run `./target/debug/botc-benchmark rankings` to review the results.
+Press `p` on the review screen or during play to toggle autoplay of the next
+recommended games. Hosted calls may incur charges. Split (`4`) shows the
+current leaderboard. Run `./target/debug/botc-benchmark rankings` to review the results.
 
 ### Pre-commit hook
 

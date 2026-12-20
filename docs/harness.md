@@ -231,7 +231,28 @@ does not guarantee a global optimum.
 4. Press `N` to enter one or more sizes from 5 to 15, such as `5,7,9`. The default is seven.
    Set optional request and dollar warnings with `#` and `$`. Submit a blank value to clear one.
 5. Press `R` or click **Review game** to see the recommended teams, roles and expected usage. Use ← and → to compare alternatives.
-6. Press Enter or click **Start game** to launch one game. Esc returns to model selection.
+6. Press Enter or click **Start game** to launch the displayed game. Esc returns to model selection.
+
+**Autoplay** starts off. Press `p` or click **Autoplay** on the review screen
+or during a running benchmark. You still start the first game with Enter.
+After each rated game the harness updates the rankings, searches again with
+the same model pool and warning thresholds using a new search seed, then
+shows the top recommendation for five seconds.
+It then starts fresh sessions and restores your monitor view. Press `p` to stop
+after the current game or cancel the countdown. Comparing alternatives during
+the countdown also returns you to manual review.
+
+Hosted calls can continue indefinitely. Autoplay pauses for missing or unrated
+results, a trajectory write failure, analysis or launch errors, or when the
+next estimate exceeds a configured warning threshold. An unknown cost also
+pauses autoplay if you set a dollar warning. These are per-game estimates.
+They do not cap actual spending or cumulative usage.
+
+Press `4` for **Split** during a benchmark. The leaderboard uses the same
+expected rank order as **Rankings** for the selected models. Ratings reflect
+completed games available when the lineup was recommended. A wide terminal
+also shows the number of rated games. **new** marks an unrated model.
+Press `L` to cycle pages when the pool does not fit.
 
 Press `+` to search the OpenRouter catalog by partial name. Use ↑ and ↓
 then Enter, or click a match to add it. Tab accepts an exact ID. Press
@@ -239,7 +260,7 @@ then Enter, or click a match to add it. Tab accepts an exact ID. Press
 a search or returns to the previous screen. The harness saves the pool,
 sizes and warning thresholds in `~/.cache/botc-mcp/benchmark.json`.
 
-After the game, click **Next game** (Shift+B) for a new recommendation
+With autoplay off, finish the game and click **Next game** (Shift+B) for a new recommendation
 or **Rematch** (Shift+M) to reverse teams. A rematch keeps the characters, seating, Drunk face, bluffs and
 red herring. It swaps model proportions across teams, rounding to whole
 seats. Each game starts fresh sessions. Press `L` to see rating changes.

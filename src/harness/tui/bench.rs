@@ -1,4 +1,4 @@
-//! One reviewed game per launch. The monitor owns live sessions until the operator returns.
+//! Benchmark selection, recommendations and game transitions.
 use super::*;
 use crate::harness::{benchmark as bm, results_log};
 use serde_json::Value;
@@ -38,6 +38,10 @@ type Analysis = Result<(Vec<bm::Proposal>, Value), String>;
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) visible: bool,
+    pub(super) autoplay: bool,
+    countdown: Option<Instant>,
+    pub(super) rank_page: usize,
+    resume_view: View,
     cfg: bm::Config,
     page: Page,
     filter: String,
@@ -58,6 +62,126 @@ fn number(v: &Value) -> f64 {
     v.as_f64().unwrap_or_default()
 }
 impl Panel {
+    fn ratings(&self) -> &[Value] {
+        self.report["ratings"].as_array().map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn split_ranks(&self, f: &mut Frame, area: Rect, guess_height: u16) -> (Rect, Rect) {
+        let rows = self.ratings();
+        let side = area.width >= 110 && area.height >= 14;
+        let height = if side {
+            guess_height.max((rows.len() as u16 + 1).min(area.height.saturating_mul(2) / 5))
+        } else {
+            guess_height + u16::from(!rows.is_empty())
+        };
+        let [top, bottom] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).areas(area);
+        if rows.is_empty() {
+            return (top, bottom);
+        }
+        let (ranks, guesses, per_page) = if side {
+            let [guesses, ranks] = Layout::horizontal([
+                Constraint::Min(1),
+                Constraint::Length((area.width / 3).min(46)),
+            ])
+            .areas(bottom);
+            (
+                ranks,
+                guesses,
+                ranks.height.saturating_sub(1).max(1) as usize,
+            )
+        } else {
+            let [ranks, guesses] =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(bottom);
+            (ranks, guesses, ((area.width as usize - 12) / 22).max(1))
+        };
+        let pages = rows.len().div_ceil(per_page);
+        let page = self.rank_page % pages;
+        let more = if pages > 1 { " L›" } else { "" };
+        let mut line = Line::from(Span::styled(
+            if side {
+                format!(
+                    " {:<width$} Rating Games",
+                    format!("Leaderboard{more}"),
+                    width = ranks.width as usize - 14
+                )
+            } else {
+                format!(" Rank{more} ")
+            },
+            Style::default().fg(Color::Cyan).bold(),
+        ));
+        let start = page * per_page;
+        for (i, r) in rows.iter().enumerate().skip(start).take(per_page) {
+            let key = r["model"].as_str().unwrap_or_default();
+            let model = key
+                .strip_prefix("openrouter:")
+                .and_then(|s| s.split_once('/').map(|(_, m)| m))
+                .or_else(|| key.strip_prefix("claude:"))
+                .unwrap_or(key);
+            let rated = r["unrated"] != true;
+            let score = if rated {
+                format!("{:.0}", number(&r["overall"]["rating"]))
+            } else {
+                "new".into()
+            };
+            let rank = if rated {
+                format!("{}", i + 1)
+            } else {
+                "·".into()
+            };
+            let color = if !rated {
+                ui::MUTED
+            } else if i == 0 {
+                ui::GOLD
+            } else {
+                Color::White
+            };
+            let width = if side {
+                ranks.width as usize - 16
+            } else {
+                (area.width as usize - 10) / per_page - 10
+            };
+            let model = crate::harness::action_log::clip_chars(model, width);
+            if side {
+                let label = format!(
+                    " {rank:>2} {model:<width$} {score:>5} {:>4}",
+                    r["games"].as_u64().unwrap_or_default()
+                );
+                ui::text(f, ui::row(ranks, (i - start + 1) as u16), label, color);
+            } else {
+                line.spans.push(Span::styled(
+                    format!(" {rank} {model} {score} "),
+                    Style::default().fg(color),
+                ));
+            }
+        }
+        f.render_widget(line.bg(ui::FOCUS), ui::row(ranks, 0));
+        (top, guesses)
+    }
+
+    pub(super) fn autoplay_label(&self) -> &'static str {
+        if self.autoplay {
+            "p Autoplay ON"
+        } else {
+            "p Autoplay off"
+        }
+    }
+    fn stop(&mut self) {
+        self.autoplay = false;
+        self.countdown = None;
+    }
+    fn schedule(&mut self) {
+        let Some(p) = self.proposals.first() else {
+            self.stop();
+            return;
+        };
+        if p.exceeds_budget(&self.cfg) || (self.cfg.dollars.is_some() && p.dollars.is_none()) {
+            self.stop();
+            self.note = "Autoplay paused · Check usage estimates before launching".into();
+        } else {
+            self.countdown = Some(Instant::now() + Duration::from_secs(5));
+        }
+    }
     pub(super) fn record(&self, proposal: &bm::Proposal, reasoning: &str) -> Value {
         serde_json::json!({
         "version":bm::VERSION,
@@ -74,6 +198,11 @@ impl Panel {
     }
     fn analyze(&mut self, reverse: bool, ratings: bool) {
         let cfg = self.cfg.clone();
+        let required_run = self
+            .previous
+            .as_ref()
+            .filter(|_| self.autoplay)
+            .map(|(_, id)| id.clone());
         if let Err(e) = cfg.check() {
             self.note = e;
             return;
@@ -96,10 +225,25 @@ impl Panel {
         self.worker = Some(rx);
         self.cancel = Arc::default();
         let stop = self.cancel.clone();
-        self.note = "Analyzing controlled games…  Esc cancel".into();
+        self.note = if self.autoplay {
+            "Autoplay · Recommending next game · p Stop · Esc Cancel".into()
+        } else {
+            "Analyzing controlled games…  Esc cancel".into()
+        };
         std::thread::spawn(move || {
             let _ = tx.send((|| {
                 let h = bm::History::load(&results_log::log_path())?;
+                if let Some(id) = required_run {
+                    if !h.games.iter().any(|g| g.run == id) {
+                        let reason = h
+                            .excluded
+                            .iter()
+                            .find(|e| e["run"] == id)
+                            .and_then(|e| e["reason"].as_str())
+                            .unwrap_or("result missing");
+                        return Err(format!("Autoplay paused · {reason} · R to review"));
+                    }
+                }
                 let analysis = h.evaluate(&cfg)?;
                 let report = analysis.report();
                 let choices = if ratings {
@@ -259,9 +403,13 @@ impl App {
             self.bench.last = format!("{result} · {tokens} reported tokens");
             self.bench.previous = Some((p, self.run_id.clone()));
             self.bench.before = self.bench.report.take();
+            self.bench.resume_view = self.view;
             self.fresh_setup();
             self.bench.cfg.seed = self.bench.cfg.seed.wrapping_add(1);
             self.bench.analyze(reverse, false);
+            if self.bench.worker.is_none() {
+                self.bench.stop();
+            }
         } else if self.bench.cfg.models.is_empty() && self.bench.previous.is_none() {
             self.bench.cfg = bm::cache_file("benchmark.json")
                 .and_then(|p| std::fs::read(p).ok())
@@ -273,6 +421,21 @@ impl App {
         self.bench.row = 0;
     }
     pub(super) fn poll_bench(&mut self) {
+        if self.should_quit || self.confirm_quit || self.help {
+            return;
+        }
+        if self.bench.autoplay && self.benchmark_finished() {
+            if self.trajectory.as_ref().is_some_and(|r| r.failed()) {
+                self.bench.stop();
+                return;
+            }
+            self.open_bench(false);
+            return;
+        }
+        if self.bench.countdown.is_some_and(|t| Instant::now() >= t) {
+            self.launch_benchmark();
+            return;
+        }
         let b = &mut self.bench;
         let Some(rx) = &b.worker else { return };
         let outcome = match rx.try_recv() {
@@ -303,8 +466,45 @@ impl App {
                 } else {
                     Page::Preview
                 };
+                if b.autoplay {
+                    b.schedule();
+                }
             }
-            Err(e) => b.note = e,
+            Err(e) => {
+                b.stop();
+                b.note = e;
+            }
+        }
+    }
+    fn launch_benchmark(&mut self) {
+        let b = &mut self.bench;
+        b.countdown = None;
+        if !results_log::enabled() {
+            b.stop();
+            b.note = "Results log unavailable. Check BOTC_RESULTS_LOG before launching.".into();
+            return;
+        }
+        let p = b.proposals[b.choice].clone();
+        self.setup_roles = bm::assignments(&p.table);
+        self.player_count = p.table.len();
+        // Setup reserves row zero for the host. Controlled launches skip that row.
+        self.seat_choices = p
+            .table
+            .first()
+            .into_iter()
+            .chain(&p.table)
+            .map(|s| SeatChoice::from_key(&s.model))
+            .collect();
+        self.controlled = Some(p);
+        self.launch();
+        if self.focus == Focus::Monitor {
+            self.view = self.bench.resume_view;
+            self.bench.visible = false
+        } else {
+            let msg = self.status.clone();
+            self.bench.stop();
+            self.fresh_setup();
+            self.bench.note = msg;
         }
     }
     pub(super) fn bench_click(&mut self, i: usize) {
@@ -317,7 +517,12 @@ impl App {
     pub(super) fn bench_key(&mut self, key: KeyCode) {
         let b = &mut self.bench;
         if b.worker.is_some() {
+            if key == KeyCode::Char('p') && b.autoplay {
+                b.stop();
+                b.note = "Autoplay off · Analyzing for review".into();
+            }
             if key == KeyCode::Esc {
+                b.stop();
                 b.cancel.store(true, Ordering::Relaxed);
                 b.worker = None;
                 b.note.clear()
@@ -342,6 +547,19 @@ impl App {
             }
             return;
         }
+        if b.page == Page::Preview && key == KeyCode::Char('p') {
+            if b.autoplay {
+                b.stop();
+            } else {
+                b.autoplay = true;
+            }
+            return;
+        }
+        if matches!(key, KeyCode::Esc | KeyCode::Char('R' | 'r' | 'M' | 'L'))
+            || b.countdown.is_some() && matches!(key, KeyCode::Left | KeyCode::Right)
+        {
+            b.stop();
+        }
         match key {
             KeyCode::Esc => {
                 match b.page {
@@ -360,33 +578,7 @@ impl App {
                 b.choice = (b.choice + if key == KeyCode::Right { 1 } else { total - 1 }) % total;
                 b.row = 0;
             }
-            KeyCode::Enter if b.page == Page::Preview => {
-                if !results_log::enabled() {
-                    b.note =
-                        "Results log unavailable. Check BOTC_RESULTS_LOG before launching.".into();
-                    return;
-                }
-                let p = b.proposals[b.choice].clone();
-                self.setup_roles = bm::assignments(&p.table);
-                self.player_count = p.table.len();
-                // Setup reserves row zero for the host. Controlled launches skip that row.
-                self.seat_choices = p
-                    .table
-                    .first()
-                    .into_iter()
-                    .chain(&p.table)
-                    .map(|s| SeatChoice::from_key(&s.model))
-                    .collect();
-                self.controlled = Some(p);
-                self.launch();
-                if self.focus == Focus::Monitor {
-                    self.bench.visible = false
-                } else {
-                    let msg = self.status.clone();
-                    self.fresh_setup();
-                    self.bench.note = msg;
-                }
-            }
+            KeyCode::Enter if b.page == Page::Preview => self.launch_benchmark(),
             _ if b.page == Page::Pool => match key {
                 KeyCode::Char('I' | 'i') => b.cfg.allow_subset = !b.cfg.allow_subset,
                 KeyCode::Tab => {
@@ -461,7 +653,7 @@ fn lines(b: &Panel) -> Vec<String> {
         Page::Rankings => {
             let mut v =
                 vec!["Rating   95% interval   Good  Evil  First  Games / excluded   Model".into()];
-            for r in b.report["ratings"].as_array().unwrap() {
+            for r in b.ratings() {
                 let a = &r["overall"];
                 let i = &a["interval"];
                 v.push(format!(
@@ -482,7 +674,7 @@ fn lines(b: &Panel) -> Vec<String> {
                     }
                 ));
             }
-            for r in b.report["ratings"].as_array().unwrap() {
+            for r in b.ratings() {
                 if let Some(old) = b.before["ratings"]
                     .as_array()
                     .into_iter()
@@ -504,7 +696,7 @@ fn lines(b: &Panel) -> Vec<String> {
                     pair["above"]
                 ))
             }
-            for r in b.report["ratings"].as_array().unwrap() {
+            for r in b.ratings() {
                 let roles = r["roles"].as_object().unwrap();
                 if !roles.is_empty() {
                     v.push(format!("{} · Role estimates and 95% intervals", r["model"]));
@@ -761,7 +953,15 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
                 )
             }
         } else if b.page == Page::Preview {
-            if b.last.is_empty() {
+            if let Some(t) = b.countdown {
+                format!(
+                    "Next game in {}s · p Stop autoplay · {}",
+                    t.saturating_duration_since(Instant::now()).as_secs() + 1,
+                    b.last
+                )
+            } else if b.autoplay {
+                "Autoplay ON · Repeats recommendations until stopped · Hosted calls may incur charges".into()
+            } else if b.last.is_empty() {
                 "↑↓ scroll · Starts one game · Hosted calls may incur charges".into()
             } else {
                 b.last.clone()
@@ -798,6 +998,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             }
             Page::Preview => {
                 controls.push(("Enter Start game", KeyCode::Enter));
+                controls.push((b.autoplay_label(), KeyCode::Char('p')));
                 if b.proposals.len() > 1 {
                     controls.push(("← Prev", KeyCode::Left));
                     controls.push(("→ Next", KeyCode::Right));
@@ -821,6 +1022,118 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn autoplay_recommends_from_completed_run_and_preserves_split() {
+        if std::env::var_os("BOTC_AUTOPLAY_TEST").is_none() {
+            let root = std::env::temp_dir().join(format!("botc-auto-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("BOTC_AUTOPLAY_TEST", "1")
+                .env("HOME", &root)
+                .env("BOTC_RESULTS_LOG", root.join("results.jsonl"))
+                .env_remove("BOTC_REASONING_DIR")
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}"
+            );
+            return;
+        }
+        let path = results_log::init();
+        let root = path.parent().unwrap().join("work");
+        let cfg = HarnessConfig {
+            work_root: root.clone(),
+            socket_path: root.join("engine.sock"),
+            grok_bin: "/bin/true".into(),
+            agent_mcp_bin: "/bin/true".into(),
+            ..Default::default()
+        };
+        let mut app = App::from_config(cfg, Backend::Grok, String::new());
+        app.bench.cfg.models = vec!["first".into(), "second".into()];
+        app.open_bench(false);
+        app.on_key(KeyCode::Char('R'));
+        let wait = |app: &mut App, expected: Page| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while app.bench.worker.is_some() {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(10));
+                app.poll_bench();
+            }
+            assert!(app.bench.page == expected, "{}", app.bench.note);
+        };
+        wait(&mut app, Page::Preview);
+        assert!(!app.bench.autoplay && app.bench.countdown.is_none());
+        app.on_key(KeyCode::Char('p'));
+        app.on_key(KeyCode::Enter);
+        assert!(app.focus == Focus::Monitor, "{}", app.bench.note);
+        app.on_key(KeyCode::Char('4'));
+        let run = app.run_id.clone();
+        let seed = app.bench.cfg.seed;
+        let gid = GameId(app.game_id.unwrap());
+        app.store.lock().unwrap().get_mut(gid).unwrap().phase = Phase::Ended {
+            winner: crate::game::Winner::Good,
+            reason: crate::game::EndReason::DemonDead,
+        };
+        app.results_poll();
+        app.poll_bench();
+        wait(&mut app, Page::Preview);
+        assert_ne!(app.run_id, run);
+        assert_eq!(app.bench.cfg.seed, seed + 1);
+        assert_eq!(app.bench.report["games"], 1);
+        assert!(app.bench.countdown.is_some());
+        assert_eq!(app.bench.choice, 0);
+        app.bench.countdown = Some(Instant::now());
+        app.poll_bench();
+        assert!(
+            app.view == View::Split && app.focus == Focus::Monitor,
+            "{}",
+            app.bench.note
+        );
+        for (w, h) in [(38, 13), (80, 24), (130, 32)] {
+            let mut t = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            t.draw(|f| ui::draw(f, &mut app)).unwrap();
+            let screen: String = t
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(screen.contains("p Autoplay ON"));
+            assert!(
+                screen.contains(if w >= 110 { "Leaderboard" } else { " Rank" }),
+                "{w} {screen}"
+            );
+            let leader = &app.bench.ratings()[0];
+            assert!(screen.contains(leader["model"].as_str().unwrap()));
+            assert!(screen.contains(&format!("{:.0}", number(&leader["overall"]["rating"]))));
+            if w == 38 {
+                app.on_key(KeyCode::Char('L'));
+                t.draw(|f| ui::draw(f, &mut app)).unwrap();
+                let page: String = t
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(page.contains(app.bench.ratings()[1]["model"].as_str().unwrap()));
+            }
+        }
+        app.on_key(KeyCode::Char('p'));
+        assert!(!app.bench.autoplay && app.agents.is_some());
+        app.shutdown();
+        assert_eq!(bm::History::load(&path).unwrap().games.len(), 1);
+        app.bench.autoplay = true;
+        app.open_bench(false);
+        wait(&mut app, Page::Pool);
+        assert!(!app.bench.autoplay && app.bench.note.contains("aborted"));
+    }
+
     #[test]
     fn selection_budgets_and_custom_ids() {
         let mut p = Panel::default();
@@ -889,6 +1202,18 @@ mod tests {
                 );
             }
         }
+        a.on_key(KeyCode::Char('p'));
+        assert!(a.bench.autoplay && a.bench.countdown.is_none());
+        a.bench.schedule();
+        assert!(a.bench.countdown.is_some());
+        a.on_key(KeyCode::Char('p'));
+        assert!(!a.bench.autoplay && a.bench.countdown.is_none());
+        a.bench.cfg.requests = Some(1);
+        a.bench.proposals[0].requests = [1, 2];
+        a.on_key(KeyCode::Char('p'));
+        a.bench.schedule();
+        assert!(!a.bench.autoplay && a.bench.countdown.is_none());
+        assert!(a.bench.note.contains("paused"));
         assert!(a.agents.is_none() && a.socket.is_none() && a.controlled.is_none());
         a.on_key(KeyCode::Esc);
         assert!(a.bench.page == Page::Pool);

@@ -316,6 +316,16 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             button(f, app, &mut footer, next, key('B'), true);
             button(f, app, &mut footer, rematch, key('M'), false);
         }
+        if app.controlled.is_some() && !app.results_terminal_logged {
+            button(
+                f,
+                app,
+                &mut footer,
+                app.bench.autoplay_label(),
+                key('p'),
+                app.bench.autoplay,
+            );
+        }
         button(f, app, &mut footer, "q Quit", key('q'), false);
         button(
             f,
@@ -484,6 +494,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "0 or Esc         Table conversation and votes",
             "1 / 2 / 3        Board / calls / agent stream",
             "4                Split with live guesses · ← → players · [ ] seats",
+            "Benchmark        p toggle autoplay · L next leaderboard page in Split",
             "5                Live guesses · d dawn · [ ] day · , . changes",
             "w                Follow the active agent",
             "Tab / Shift+Tab  Next / previous agent",

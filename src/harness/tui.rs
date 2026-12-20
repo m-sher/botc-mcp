@@ -832,6 +832,7 @@ impl App {
                 return;
             }
             if self.benchmark_finished() && matches!(code, KeyCode::Char('B' | 'M')) {
+                self.bench.autoplay = false;
                 self.open_bench(code == KeyCode::Char('M'));
                 return;
             }
@@ -869,6 +870,21 @@ impl App {
             KeyCode::Char('?') => {
                 self.help = true;
                 self.help_scroll = 0;
+            }
+            KeyCode::Char('p')
+                if monitor && self.controlled.is_some() && !self.results_terminal_logged =>
+            {
+                self.bench.autoplay = !self.bench.autoplay;
+                self.status = if self.bench.autoplay {
+                    "Autoplay on · Repeating recommended games may incur charges".into()
+                } else {
+                    "Autoplay off · Stopping after this game".into()
+                };
+            }
+            KeyCode::Char('L')
+                if monitor && self.controlled.is_some() && self.view == View::Split =>
+            {
+                self.bench.rank_page += 1;
             }
             KeyCode::Char('q') if monitor && !self.results_terminal_logged => {
                 self.confirm_quit = true
@@ -1170,7 +1186,7 @@ impl App {
             }
         }
         // Refresh resolved path so workdir config gets an absolute sibling if possible.
-        self.cfg.agent_mcp_bin = find_agent_mcp_bin();
+        self.cfg.agent_mcp_bin = resolve_agent_mcp_bin_for_display(&self.cfg);
 
         self.player_names = (0..self.player_count).map(|i| format!("P{i}")).collect();
         let seed = if self.controlled.is_some() {

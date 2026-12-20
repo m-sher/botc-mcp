@@ -80,8 +80,13 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &mut App) -> Rect {
         let height = snapshot.as_ref().map_or(1, |round| {
             (round.actual.len() as u16 + 3).min((area.height.saturating_mul(2) / 5).max(3))
         });
-        let [top, bottom] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).areas(area);
+        let (top, bottom) = if app.controlled.is_some() {
+            app.bench.split_ranks(f, area, height)
+        } else {
+            Layout::vertical([Constraint::Min(1), Constraint::Length(height)])
+                .areas::<2>(area)
+                .into()
+        };
         app.hit_guesses = bottom;
         (top, bottom)
     } else {
