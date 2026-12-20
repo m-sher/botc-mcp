@@ -57,7 +57,7 @@ These include hidden roles, private guesses and available reasoning. Set
 `BOTC_TRAJECTORIES=0` before launch to disable them.
 
 For the [local Nemotron LoRA pilot](docs/sft.md#compare-the-adapter-with-the-base-model),
-press `B` then `n` to select the installed base and adapter in Benchmark mode.
+press `B` then `n` to add the trained model to your Benchmark pool.
 The [training guide](docs/sft.md) covers setup and private dataset export.
 
 Press `?` in the [TUI](docs/harness.md#monitor-screen) for shortcuts and log locations.

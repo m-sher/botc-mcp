@@ -290,8 +290,11 @@ impl Panel {
             .any(|key| key.strip_prefix("openrouter:") == Some(model))
     }
     pub(super) fn add_router(&mut self, model: &str) {
-        if !self.has_router(model) {
-            self.toggle(format!("openrouter:{model}"), false);
+        self.add_model(format!("openrouter:{model}"));
+    }
+    fn add_model(&mut self, key: String) {
+        if !self.cfg.models.contains(&key) {
+            self.toggle(key, false);
         }
         self.filter.clear();
         self.selected_only = true;
@@ -343,6 +346,12 @@ impl Panel {
         Ok(())
     }
 }
+fn local_pilot(cfg: &HarnessConfig) -> Option<&String> {
+    cfg.nemotron_models
+        .iter()
+        .find(|id| id.starts_with("pilot-"))
+}
+
 impl App {
     fn bench_models(&self) -> Vec<String> {
         let b = &self.bench;
@@ -588,23 +597,13 @@ impl App {
             KeyCode::Enter if b.page == Page::Preview => self.launch_benchmark(),
             _ if b.page == Page::Pool => match key {
                 KeyCode::Char('n') => {
-                    if self.cfg.nemotron_models.len() != 2 {
+                    let Some(id) = local_pilot(&self.cfg) else {
                         b.note = "Install the local base model and pilot adapter. See docs/sft.md."
                             .into();
                         return;
-                    }
-                    b.cfg.models = self
-                        .cfg
-                        .nemotron_models
-                        .iter()
-                        .map(|id| crate::harness::balance::node_key("nemotron", id))
-                        .collect();
-                    b.cfg.anchor = None;
-                    b.cfg.allow_subset = false;
-                    b.filter.clear();
-                    b.selected_only = true;
-                    b.row = 0;
-                    b.note = "Local base vs pilot · N sizes · R review".into();
+                    };
+                    b.add_model(crate::harness::balance::node_key("nemotron", id));
+                    b.note = format!("Pilot in pool · {} selected · R review", b.cfg.models.len());
                 }
                 KeyCode::Char('I' | 'i') => b.cfg.allow_subset = !b.cfg.allow_subset,
                 KeyCode::Tab => {
@@ -1004,8 +1003,8 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         match b.page {
             Page::Pool => {
                 controls.push(("R Review game", KeyCode::Char('R')));
-                if app.cfg.nemotron_models.len() == 2 {
-                    controls.push(("n Base vs pilot", KeyCode::Char('n')));
+                if local_pilot(&app.cfg).is_some() {
+                    controls.push(("n Add pilot", KeyCode::Char('n')));
                 }
                 controls.push(("+ OpenRouter", KeyCode::Char('+')));
                 controls.push((
@@ -1164,6 +1163,32 @@ mod tests {
     }
 
     #[test]
+    fn adding_pilot_preserves_mixed_pool_and_settings() {
+        let cfg = HarnessConfig {
+            nemotron_models: vec!["base-4b".into(), "pilot-4b-12345678".into()],
+            ..Default::default()
+        };
+        let mut app = App::from_config(cfg, Backend::Grok, String::new());
+        app.bench.visible = true;
+        app.bench.cfg.models = vec!["claude:c".into(), "openrouter:nvidia/super:free".into()];
+        app.bench.cfg.anchor = Some("anchor".into());
+        app.bench.cfg.allow_subset = true;
+        app.on_key(KeyCode::Char('n'));
+        app.on_key(KeyCode::Char('n'));
+        assert_eq!(
+            app.bench.cfg.models,
+            [
+                "claude:c",
+                "openrouter:nvidia/super:free",
+                "nemotron:pilot-4b-12345678"
+            ]
+        );
+        assert_eq!(app.bench.cfg.anchor.as_deref(), Some("anchor"));
+        assert!(app.bench.cfg.allow_subset);
+        assert!(!app.bench_models().contains(&"nemotron:base-4b".into()));
+    }
+
+    #[test]
     fn local_pair_has_distinct_rating_keys_and_skips_provider_costs() {
         let cfg = HarnessConfig {
             nemotron_models: vec!["base-4b".into(), "pilot-4b-12345678".into()],
@@ -1171,8 +1196,7 @@ mod tests {
         };
         let mut app = App::from_config(cfg, Backend::Grok, String::new());
         app.bench.visible = true;
-        app.bench.cfg.models = vec!["other".into()];
-        app.bench.cfg.anchor = Some("anchor".into());
+        app.bench.cfg.models = vec!["nemotron:base-4b".into()];
         app.on_key(KeyCode::Char('n'));
         assert_eq!(
             app.bench.cfg.models,

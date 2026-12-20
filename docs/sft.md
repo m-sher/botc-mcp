@@ -65,9 +65,11 @@ cargo build --bins
 ./target/debug/botc-tui
 ```
 
-Press `B`, then lowercase `n` for **Base vs pilot**. This replaces the
-selection with the local pair and clears the anchor. Press uppercase `N`
-to change table sizes, `R` to review, and Enter to launch. The first load
+Press `B`, then lowercase `n` for **Add pilot**. This adds the trained Nano 4B
+to your existing pool. To compare it with the original checkpoint, select
+`nemotron:base-4b` separately. With subsets enabled, any model can sit out
+a game. Press uppercase `N` to change table sizes, `R` to review, and Enter
+to launch. The first load
 can take several seconds. Use `4` for Split or `p` to toggle autoplay.
 Individual models also appear under the `nemotron:` prefix in the pool.
 The pilot ID includes the first eight hexadecimal digits of the adapter

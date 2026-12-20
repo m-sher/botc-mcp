@@ -207,8 +207,8 @@ OpenRouter supports its catalog and exact IDs. Each agent keeps its selection ac
 ### Benchmark mode
 
 For the [local Nemotron comparison](sft.md#compare-the-adapter-with-the-base-model),
-press `B` then lowercase `n` in setup to select just the base model and pilot.
-Press `R` to review and Enter to start. The pair requires no API key.
+press `B` then lowercase `n` in setup to add the pilot alongside your selected models.
+Press `R` to review and Enter to start. Hosted models still need their usual credentials.
 
 Benchmark games use the engine as Storyteller. Select at least two models
 to rank. An optional anchor is eligible for seats and excluded from the
